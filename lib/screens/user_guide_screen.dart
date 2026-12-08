@@ -294,6 +294,11 @@ class UserGuideScreen extends StatelessWidget {
                   detail:
                       'Select "Replace Data" to overwrite current data with a backup file. A safety warning dialog prompts you to confirm before replacing any data.',
                 ),
+                _GuideStep(
+                  title: 'Optional GitHub Cloud Sync & Conflict Resolution',
+                  detail:
+                      'Go to Menu > GitHub Cloud Sync to connect your private GitHub repository (purchase-tracker-data) using a Fine-Grained Personal Access Token (PAT). When syncing existing data, a Conflict Resolution dialog lets you choose between "Merge Data" (combines local & GitHub data), "Use Remote Data", or "Use Local Data". Zero 3rd-party servers!',
+                ),
               ],
             ),
 

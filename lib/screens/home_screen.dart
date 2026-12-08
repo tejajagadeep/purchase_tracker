@@ -12,9 +12,11 @@ import '../widgets/sub_group_card.dart';
 import '../widgets/summary_card.dart';
 import 'backup_restore_screen.dart';
 import 'calendar_expense_screen.dart';
+import 'github_sync_screen.dart';
 import 'manage_categories_screen.dart';
 import 'manage_templates_screen.dart';
 import 'user_guide_screen.dart';
+import '../services/github_sync_service.dart';
 import '../utils/formatters.dart';
 
 enum SortOption {
@@ -60,11 +62,35 @@ class _HomeScreenState extends State<HomeScreen> {
   final _priceInputFormatter = FilteringTextInputFormatter.allow(
     RegExp(r'^\d{0,12}(\.\d{0,2})?'),
   );
+  
+  final GitHubSyncService _syncService = GitHubSyncService();
 
   @override
   void initState() {
     super.initState();
-    _loadData();
+    _loadData().then((_) => _checkAutoSync());
+  }
+
+  Future<void> _checkAutoSync() async {
+    final creds = await _syncService.loadCredentials();
+    if (creds != null && creds.autoSync) {
+      try {
+        final remoteData = await _syncService.fetchFromGitHub(creds);
+        if (remoteData != null) {
+          await _syncService.syncWithResolution(creds, remoteData: remoteData, mode: ConflictResolution.merge);
+          await _loadData();
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _triggerAutoSyncPush() async {
+    final creds = await _syncService.loadCredentials();
+    if (creds != null && creds.autoSync) {
+      try {
+        await _syncService.pushToGitHub(creds);
+      } catch (_) {}
+    }
   }
 
   @override
@@ -619,7 +645,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 setState(() {
                   _groups.add(newGroup);
                 });
-                _repository.saveGroups(_groups);
+                _repository.saveGroups(_groups).then((_) => _triggerAutoSyncPush());
                 Navigator.pop(context);
                 _selectGroup(newGroup);
               }
@@ -726,7 +752,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       _activeGroup = updatedGroup;
                     }
                   });
-                  _repository.saveGroups(_groups);
+                  _repository.saveGroups(_groups).then((_) => _triggerAutoSyncPush());
                 }
                 Navigator.pop(context);
               }
@@ -824,7 +850,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 });
                 _repository.getSubGroups().then((allSubGroups) {
                   allSubGroups.add(newSubGroup);
-                  _repository.saveSubGroups(allSubGroups);
+                  _repository.saveSubGroups(allSubGroups).then((_) => _triggerAutoSyncPush());
                 });
                 Navigator.pop(context);
               }
@@ -932,7 +958,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       final allIdx = allSubs.indexWhere((sg) => sg.id == subGroup.id);
                       if (allIdx != -1) {
                         allSubs[allIdx] = updatedSubGroup;
-                        _repository.saveSubGroups(allSubs);
+                        _repository.saveSubGroups(allSubs).then((_) => _triggerAutoSyncPush());
                       }
                     });
                   }
@@ -1391,6 +1417,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _groups = updatedGroups;
     });
     await _selectGroup(targetGroup);
+    _triggerAutoSyncPush();
 
     messenger.showSnackBar(
       SnackBar(
@@ -1433,6 +1460,7 @@ class _HomeScreenState extends State<HomeScreen> {
               });
               final nextGroup = _groups.first;
               await _selectGroup(nextGroup);
+              _triggerAutoSyncPush();
               messenger.showSnackBar(
                 SnackBar(content: Text('Group "${group.name}" deleted.')),
               );
@@ -1450,6 +1478,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _saveItems() async {
     if (_activeGroup != null) {
       await _repository.saveItemsForGroup(_activeGroup!.id, _items);
+      _triggerAutoSyncPush();
     }
   }
 
@@ -1935,6 +1964,19 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  void _openGitHubSync() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => GitHubSyncScreen(
+          onDataSynced: () {
+            _loadData();
+          },
+        ),
+      ),
+    );
+  }
+
   void _openManageCategories() {
     Navigator.push(
       context,
@@ -2359,6 +2401,8 @@ class _HomeScreenState extends State<HomeScreen> {
             onSelected: (value) {
               if (value == 'user_guide') {
                 _openUserGuide();
+              } else if (value == 'github_sync') {
+                _openGitHubSync();
               } else if (value == 'currency_settings') {
                 _showCurrencySettingsDialog();
               } else if (value == 'calendar') {
@@ -2385,6 +2429,21 @@ class _HomeScreenState extends State<HomeScreen> {
                     Expanded(
                       child: Text(
                         'User Guide & Help',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'github_sync',
+                child: Row(
+                  children: [
+                    Icon(Icons.cloud_sync_outlined, size: 20),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'GitHub Cloud Sync',
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
