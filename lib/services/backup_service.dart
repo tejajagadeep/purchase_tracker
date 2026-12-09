@@ -11,6 +11,7 @@ import '../models/purchase_group.dart';
 import '../models/purchase_item.dart';
 import '../models/sub_group.dart';
 import '../repositories/purchase_repository.dart';
+import '../utils/formatters.dart';
 
 class BackupService {
   final IPurchaseRepository _repository = PurchaseRepository();
@@ -28,6 +29,7 @@ class BackupService {
   // ---------------------------------------------------------------------------
 
   Future<String> createBackupJson() async {
+    await CurrencyManager.loadCurrencySymbol();
     final groups = await _repository.getGroups(includeTemplates: true);
     final subGroups = await _repository.getSubGroups();
     final items = await _repository.getItems();
@@ -40,6 +42,8 @@ class BackupService {
       'groups': groups.map((g) => g.toMap()).toList(),
       'subGroups': subGroups.map((sg) => sg.toMap()).toList(),
       'categories': categories,
+      if (CurrencyManager.currentSymbol != '₹')
+        'currencySymbol': CurrencyManager.currentSymbol,
       'items': items.map((i) => i.toMap()).toList(),
     };
 
@@ -144,21 +148,32 @@ class BackupService {
       List<SubGroup> newSubGroups = [];
       List<PurchaseItem> newItems = [];
       List<String> newCategories = [];
+      String? newCurrencySymbol;
+      bool hasSchemaMap = false;
+      bool hasSubGroupsKey = false;
+      bool hasItemsKey = false;
 
       if (decoded is Map<String, dynamic>) {
+        hasSubGroupsKey = decoded['subGroups'] is List;
+        hasItemsKey = decoded['items'] is List;
+        hasSchemaMap = decoded['groups'] is List ||
+            hasSubGroupsKey ||
+            hasItemsKey ||
+            decoded['categories'] is List;
+
         if (decoded['groups'] != null && decoded['groups'] is List) {
           for (final g in decoded['groups']) {
             if (g is Map) newGroups.add(PurchaseGroup.fromMap(Map<String, dynamic>.from(g)));
           }
         }
 
-        if (decoded['subGroups'] != null && decoded['subGroups'] is List) {
+        if (hasSubGroupsKey) {
           for (final sg in decoded['subGroups']) {
             if (sg is Map) newSubGroups.add(SubGroup.fromMap(Map<String, dynamic>.from(sg)));
           }
         }
 
-        if (decoded['items'] != null && decoded['items'] is List) {
+        if (hasItemsKey) {
           for (final i in decoded['items']) {
             if (i is Map) newItems.add(PurchaseItem.fromMap(Map<String, dynamic>.from(i)));
           }
@@ -169,13 +184,24 @@ class BackupService {
             newCategories.add(c.toString());
           }
         }
+
+        if (decoded['currencySymbol'] is String &&
+            (decoded['currencySymbol'] as String).trim().isNotEmpty) {
+          newCurrencySymbol = (decoded['currencySymbol'] as String).trim();
+        }
       } else if (decoded is List) {
         for (final i in decoded) {
           if (i is Map) newItems.add(PurchaseItem.fromMap(Map<String, dynamic>.from(i)));
         }
       }
 
-      if (newGroups.isEmpty && newSubGroups.isEmpty && newItems.isEmpty && newCategories.isEmpty) {
+      final bool allListsEmpty =
+          newGroups.isEmpty && newSubGroups.isEmpty && newItems.isEmpty && newCategories.isEmpty;
+
+      if (merge && allListsEmpty) {
+        return false;
+      }
+      if (!merge && !hasSchemaMap && allListsEmpty) {
         return false;
       }
 
@@ -189,7 +215,9 @@ class BackupService {
         final Map<String, String> groupIdMap = {};
         for (final newG in newGroups) {
           final cleanName = newG.name.trim().toLowerCase();
-          final match = existingGroups.where((g) => g.name.trim().toLowerCase() == cleanName);
+          final match = existingGroups.where(
+            (g) => g.isTemplate == newG.isTemplate && g.name.trim().toLowerCase() == cleanName,
+          );
           if (match.isNotEmpty) {
             groupIdMap[newG.id] = match.first.id;
           } else {
@@ -255,17 +283,34 @@ class BackupService {
         await _repository.saveItems(existingItems);
         await CategoryManager.saveCategories(mergedCategories);
       } else {
-        if (newGroups.isNotEmpty) {
+        if (hasSchemaMap) {
+          // Ensure at least one non-template group exists so HomeScreen always has an active group
+          if (!newGroups.any((g) => !g.isTemplate)) {
+            newGroups.insert(
+              0,
+              PurchaseGroup(
+                id: 'bike_touring',
+                name: 'Main Purchase Group',
+                description: 'Default purchase group',
+                iconName: 'folder_outlined',
+              ),
+            );
+          }
           await _repository.saveGroups(newGroups);
-        }
-        if (newSubGroups.isNotEmpty) {
-          await _repository.saveSubGroups(newSubGroups);
-        }
-        if (newItems.isNotEmpty) {
+          if (hasSubGroupsKey) {
+            await _repository.saveSubGroups(newSubGroups);
+          }
+          if (hasItemsKey) {
+            await _repository.saveItems(newItems);
+          }
+          if (newCategories.isNotEmpty) {
+            await CategoryManager.saveCategories(newCategories);
+          }
+          if (newCurrencySymbol != null) {
+            await CurrencyManager.saveCurrencySymbol(newCurrencySymbol);
+          }
+        } else if (newItems.isNotEmpty) {
           await _repository.saveItems(newItems);
-        }
-        if (newCategories.isNotEmpty) {
-          await CategoryManager.saveCategories(newCategories);
         }
       }
 

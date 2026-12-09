@@ -39,7 +39,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final IPurchaseRepository _repository = PurchaseRepository();
 
   List<PurchaseItem> _items = [];
@@ -64,37 +64,45 @@ class _HomeScreenState extends State<HomeScreen> {
   );
   
   final GitHubSyncService _syncService = GitHubSyncService();
+  bool _isCheckingAutoSync = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadData().then((_) => _checkAutoSync());
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _checkAutoSync();
+    }
+  }
+
   Future<void> _checkAutoSync() async {
-    final creds = await _syncService.loadCredentials();
-    if (creds != null && creds.autoSync) {
-      try {
-        final remoteData = await _syncService.fetchFromGitHub(creds);
-        if (remoteData != null) {
-          await _syncService.syncWithResolution(creds, remoteData: remoteData, mode: ConflictResolution.merge);
-          await _loadData();
-        }
-      } catch (_) {}
+    if (_isCheckingAutoSync) return;
+    _isCheckingAutoSync = true;
+    try {
+      final updated = await _syncService.fetchLatestIfAutoSync();
+      if (updated && mounted) {
+        await _loadData();
+      }
+    } catch (_) {
+    } finally {
+      _isCheckingAutoSync = false;
     }
   }
 
   Future<void> _triggerAutoSyncPush() async {
-    final creds = await _syncService.loadCredentials();
-    if (creds != null && creds.autoSync) {
-      try {
-        await _syncService.pushToGitHub(creds);
-      } catch (_) {}
-    }
+    try {
+      await _syncService.pushIfAutoSyncEnabled();
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _searchController.dispose();
     super.dispose();
   }
@@ -111,14 +119,18 @@ class _HomeScreenState extends State<HomeScreen> {
 
       final loadedSubGroups = await _repository.getSubGroups(groupId: activeGroup.id);
       final loadedItems = await _repository.getItems(groupId: activeGroup.id);
+      final preservedSubGroup = _activeSubGroup == null
+          ? null
+          : loadedSubGroups.where((sg) => sg.id == _activeSubGroup!.id).firstOrNull;
 
+      if (!mounted) return;
       setState(() {
         _categories = loadedCategories;
         _groups = loadedGroups;
         _activeGroup = activeGroup;
         _subGroups = loadedSubGroups;
         _sortSubGroups();
-        _activeSubGroup = null;
+        _activeSubGroup = preservedSubGroup;
         _items = loadedItems;
         _isLoading = false;
       });
@@ -174,6 +186,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (allIdx != -1) {
         allSubs[allIdx] = updatedSubGroup;
         await _repository.saveSubGroups(allSubs);
+        _triggerAutoSyncPush();
       }
 
       messenger.showSnackBar(
@@ -234,6 +247,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (_activeGroup != null) {
         await _repository.saveItemsForGroup(_activeGroup!.id, _items);
       }
+      _triggerAutoSyncPush();
 
       messenger.showSnackBar(
         SnackBar(
@@ -257,6 +271,7 @@ class _HomeScreenState extends State<HomeScreen> {
       });
       setState(() {});
       await _repository.saveGroups(_groups);
+      _triggerAutoSyncPush();
       messenger.showSnackBar(
         SnackBar(
           content: Text(
@@ -1029,6 +1044,7 @@ class _HomeScreenState extends State<HomeScreen> {
             FilledButton(
               onPressed: () async {
                 await CurrencyManager.saveCurrencySymbol(current);
+                _triggerAutoSyncPush();
                 if (context.mounted) {
                   setState(() {});
                   Navigator.pop(context);
@@ -2292,12 +2308,13 @@ class _HomeScreenState extends State<HomeScreen> {
               setState(() {
                 _items.removeWhere((item) => item.id == itemWithSubGroup.id);
               });
-              await _saveItems();
+              await _repository.saveItemsForGroup(_activeGroup!.id, _items);
 
               // Save item to target group
               final targetItems = await _repository.getItems(groupId: itemWithSubGroup.groupId);
               targetItems.add(itemWithSubGroup);
               await _repository.saveItemsForGroup(itemWithSubGroup.groupId, targetItems);
+              _triggerAutoSyncPush();
 
               final targetGroup = _groups.firstWhere(
                 (g) => g.id == itemWithSubGroup.groupId,

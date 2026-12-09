@@ -1,12 +1,15 @@
 import 'package:flutter/material.dart';
+import '../repositories/purchase_repository.dart';
 import '../services/github_sync_service.dart';
 
 class GitHubSyncScreen extends StatefulWidget {
   final VoidCallback onDataSynced;
+  final GitHubSyncService? syncService;
 
   const GitHubSyncScreen({
     super.key,
     required this.onDataSynced,
+    this.syncService,
   });
 
   @override
@@ -14,7 +17,8 @@ class GitHubSyncScreen extends StatefulWidget {
 }
 
 class _GitHubSyncScreenState extends State<GitHubSyncScreen> {
-  final GitHubSyncService _syncService = GitHubSyncService();
+  late final GitHubSyncService _syncService =
+      widget.syncService ?? GitHubSyncService();
   final _formKey = GlobalKey<FormState>();
 
   late TextEditingController _ownerController;
@@ -131,6 +135,91 @@ class _GitHubSyncScreenState extends State<GitHubSyncScreen> {
     );
   }
 
+  Future<ConflictResolution?> _showAutoSyncSourceDialog(
+    String owner,
+    String repo,
+    Map<String, dynamic> remoteData,
+  ) async {
+    final repoSummary = GitHubSyncService.summarizeRemoteData(remoteData);
+    final repoRef = PurchaseRepository();
+    final localGroups = await repoRef.getGroups(includeTemplates: true);
+    final localItems = await repoRef.getItems();
+    if (!mounted) return null;
+
+    ConflictResolution selected = ConflictResolution.useRemote;
+
+    return showDialog<ConflictResolution>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.cloud_sync, color: Colors.blue),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Choose Sync Source',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          content: RadioGroup<ConflictResolution>(
+            groupValue: selected,
+            onChanged: (val) {
+              if (val != null) setDialogState(() => selected = val);
+            },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Auto-Sync is being turned on for @$owner/$repo.\n\nWhich data should be kept as the starting point?',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                RadioListTile<ConflictResolution>(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Pick Repo (GitHub) Data',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  ),
+                  subtitle: Text(
+                    'Replaces local data with GitHub (${repoSummary.groups} groups, ${repoSummary.items} items).',
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  value: ConflictResolution.useRemote,
+                ),
+                RadioListTile<ConflictResolution>(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Pick Local Device Data',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  ),
+                  subtitle: Text(
+                    'Overwrites GitHub purchases.json with device data (${localGroups.length} groups, ${localItems.length} items).',
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  value: ConflictResolution.useLocal,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, null),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, selected),
+              child: const Text('Enable Auto-Sync'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _connectRepository() async {
     if (!_formKey.currentState!.validate()) return;
 
@@ -148,8 +237,8 @@ class _GitHubSyncScreenState extends State<GitHubSyncScreen> {
     try {
       final remoteData = await _syncService.fetchFromGitHub(creds);
 
-      ConflictResolution mode = ConflictResolution.merge;
-      if (remoteData != null) {
+      ConflictResolution mode = ConflictResolution.useLocal;
+      if (remoteData != null && !GitHubSyncService.isRemoteEmpty(remoteData)) {
         if (!mounted) return;
         setState(() {
           _isSyncing = false;
@@ -187,8 +276,9 @@ class _GitHubSyncScreenState extends State<GitHubSyncScreen> {
   }
 
   Future<void> _toggleAutoSync(bool value) async {
-    if (_activeCredentials == null) return;
-    
+    if (_activeCredentials == null || _isSyncing) return;
+    final messenger = ScaffoldMessenger.of(context);
+
     final updatedCreds = GitHubSyncCredentials(
       owner: _activeCredentials!.owner,
       repo: _activeCredentials!.repo,
@@ -196,14 +286,79 @@ class _GitHubSyncScreenState extends State<GitHubSyncScreen> {
       autoSync: value,
     );
 
-    await _syncService.saveCredentials(updatedCreds);
+    if (!value) {
+      await _syncService.saveCredentials(updatedCreds);
+      if (!mounted) return;
+      setState(() {
+        _activeCredentials = updatedCreds;
+      });
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Auto-Sync Disabled (changes stay local only)')),
+      );
+      return;
+    }
+
     setState(() {
-      _activeCredentials = updatedCreds;
+      _isSyncing = true;
     });
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(value ? 'Auto-Sync Enabled' : 'Auto-Sync Disabled')),
-    );
+    try {
+      final remoteData = await _syncService.fetchFromGitHub(_activeCredentials!);
+      final bool remoteEmpty = GitHubSyncService.isRemoteEmpty(remoteData);
+
+      ConflictResolution mode = ConflictResolution.useLocal;
+      if (!remoteEmpty && remoteData != null) {
+        if (!mounted) return;
+        setState(() {
+          _isSyncing = false;
+        });
+        final choice = await _showAutoSyncSourceDialog(
+          _activeCredentials!.owner,
+          _activeCredentials!.repo,
+          remoteData,
+        );
+        if (choice == null) return; // User cancelled — keep Auto-Sync OFF
+        mode = choice;
+        setState(() {
+          _isSyncing = true;
+        });
+      }
+
+      await _syncService.syncWithResolution(
+        updatedCreds,
+        remoteData: remoteData,
+        mode: mode,
+      );
+      widget.onDataSynced();
+      if (!mounted) return;
+      setState(() {
+        _activeCredentials = updatedCreds;
+        _isSyncing = false;
+      });
+
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            remoteEmpty
+                ? 'Repository was empty — pushed local data & enabled Auto-Sync!'
+                : (mode == ConflictResolution.useRemote
+                    ? 'Auto-Sync enabled using Repo data!'
+                    : 'Auto-Sync enabled and pushed Local data to GitHub!'),
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSyncing = false;
+      });
+      messenger.showSnackBar(
+        SnackBar(
+          backgroundColor: Colors.red,
+          content: Text(e.toString().replaceAll('Exception: ', '')),
+        ),
+      );
+    }
   }
 
   Future<void> _syncNow() async {
@@ -217,8 +372,8 @@ class _GitHubSyncScreenState extends State<GitHubSyncScreen> {
     try {
       final remoteData = await _syncService.fetchFromGitHub(_activeCredentials!);
 
-      ConflictResolution mode = ConflictResolution.merge;
-      if (remoteData != null) {
+      ConflictResolution mode = ConflictResolution.useLocal;
+      if (remoteData != null && !GitHubSyncService.isRemoteEmpty(remoteData)) {
         if (!mounted) return;
         setState(() {
           _isSyncing = false;
@@ -401,11 +556,11 @@ class _GitHubSyncScreenState extends State<GitHubSyncScreen> {
                             const SizedBox(height: 16),
                             SwitchListTile(
                               title: const Text('Auto-Sync Changes', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                              subtitle: const Text('Automatically merge with GitHub when opening the app, and push when making changes.', style: TextStyle(fontSize: 11)),
+                              subtitle: const Text('Fetch latest data from GitHub when opening the app, and push changes immediately. When off, changes stay local only.', style: TextStyle(fontSize: 11)),
                               value: _activeCredentials!.autoSync,
-                              onChanged: _toggleAutoSync,
+                              onChanged: _isSyncing ? null : _toggleAutoSync,
                               contentPadding: EdgeInsets.zero,
-                              activeColor: theme.colorScheme.primary,
+                              activeThumbColor: theme.colorScheme.primary,
                             ),
                             const Divider(height: 24),
                             SizedBox(

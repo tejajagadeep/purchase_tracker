@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/backup_service.dart';
+import '../services/github_sync_service.dart';
 
 class BackupRestoreScreen extends StatefulWidget {
   final VoidCallback onDataRestored;
@@ -16,6 +17,7 @@ class BackupRestoreScreen extends StatefulWidget {
 
 class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
   final BackupService _backupService = BackupService();
+  final GitHubSyncService _syncService = GitHubSyncService();
   bool _isProcessing = false;
 
   Future<void> _saveToLocalStorage() async {
@@ -115,6 +117,9 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     });
 
     if (success) {
+      try {
+        await _syncService.pushIfAutoSyncEnabled();
+      } catch (_) {}
       widget.onDataRestored();
       messenger.showSnackBar(
         SnackBar(
@@ -221,6 +226,9 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                       _isProcessing = false;
                     });
                     if (success) {
+                      try {
+                        await _syncService.pushIfAutoSyncEnabled();
+                      } catch (_) {}
                       widget.onDataRestored();
                       messenger.showSnackBar(
                         const SnackBar(

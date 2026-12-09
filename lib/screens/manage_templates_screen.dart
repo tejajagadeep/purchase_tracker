@@ -4,6 +4,7 @@ import '../constants/categories.dart';
 import '../models/purchase_group.dart';
 import '../models/purchase_item.dart';
 import '../repositories/purchase_repository.dart';
+import '../services/github_sync_service.dart';
 import '../utils/formatters.dart';
 
 class ManageTemplatesScreen extends StatefulWidget {
@@ -15,6 +16,7 @@ class ManageTemplatesScreen extends StatefulWidget {
 
 class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
   final IPurchaseRepository _repository = PurchaseRepository();
+  final GitHubSyncService _syncService = GitHubSyncService();
 
   List<PurchaseGroup> _templateGroups = [];
   PurchaseGroup? _selectedTemplate;
@@ -88,6 +90,9 @@ class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
   Future<void> _saveTemplateItems() async {
     if (_selectedTemplate == null) return;
     await _repository.saveItemsForGroup(_selectedTemplate!.id, _templateItems);
+    try {
+      await _syncService.pushIfAutoSyncEnabled();
+    } catch (_) {}
   }
 
   void _showAddTemplateItemDialog() {
@@ -342,6 +347,9 @@ class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
 
     if (confirm == true) {
       await _repository.deleteGroup(groupToDelete.id);
+      try {
+        await _syncService.pushIfAutoSyncEnabled();
+      } catch (_) {}
       final groups = await _repository.getTemplateGroups();
       setState(() {
         _templateGroups = groups;
@@ -403,9 +411,12 @@ class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
                   _templateGroups.add(newGroup);
                 });
 
-                _repository.getGroups(includeTemplates: true).then((allGroups) {
+                _repository.getGroups(includeTemplates: true).then((allGroups) async {
                   allGroups.add(newGroup);
-                  _repository.saveGroups(allGroups);
+                  await _repository.saveGroups(allGroups);
+                  try {
+                    await _syncService.pushIfAutoSyncEnabled();
+                  } catch (_) {}
                 });
 
                 Navigator.pop(context);
