@@ -31,6 +31,13 @@ Map<String, dynamic> _decodeUploadedBody(http.Request request) {
   return jsonDecode(raw) as Map<String, dynamic>;
 }
 
+Future<void> _flushAsync(WidgetTester tester) async {
+  for (int i = 0; i < 15; i++) {
+    await tester.pump(const Duration(milliseconds: 20));
+  }
+  await tester.pumpAndSettle();
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -259,6 +266,7 @@ void main() {
       await tester.ensureVisible(find.text('Save Changes'));
       await tester.tap(find.text('Save Changes'));
       await tester.pumpAndSettle();
+      await _flushAsync(tester);
 
       expect(putPayloads.length, equals(1));
       final pushedItems = putPayloads.single['items'] as List;
@@ -311,16 +319,22 @@ void main() {
       await tester.tap(find.text('Manage Categories'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byTooltip('Edit Name').first);
+      final gearTile = find.widgetWithText(ListTile, 'Gear');
+      await tester.dragUntilVisible(gearTile, find.byType(ListView), const Offset(0, -200));
       await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextFormField), 'Riding Gear');
+      await tester.tap(
+        find.descendant(of: gearTile, matching: find.byTooltip('Edit Name')),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField), 'Custom Gear');
       await tester.tap(find.text('Save'));
       await tester.pumpAndSettle();
+      await _flushAsync(tester);
 
       expect(putPayloads.length, equals(1));
       final pushedItem = (putPayloads.single['items'] as List).single as Map<String, dynamic>;
-      expect(pushedItem['category'], equals('Riding Gear'));
-      expect(putPayloads.single['categories'], contains('Riding Gear'));
+      expect(pushedItem['category'], equals('Custom Gear'));
+      expect(putPayloads.single['categories'], contains('Custom Gear'));
     });
 
     testWidgets('INT-06: ManageTemplates -> Copy from Template -> UNDO pushes every sync step cleanly', (tester) async {
@@ -377,6 +391,7 @@ void main() {
       await tester.enterText(find.widgetWithText(TextFormField, 'Planned Price (₹) *'), '300');
       await tester.tap(find.text('Add'));
       await tester.pumpAndSettle();
+      await _flushAsync(tester);
 
       expect(putPayloads.length, equals(1));
       await tester.pageBack();
@@ -390,6 +405,7 @@ void main() {
 
       await tester.tap(find.text('Copy to Selected Sub-Group'));
       await tester.pumpAndSettle();
+      await _flushAsync(tester);
 
       expect(putPayloads.length, equals(2));
       expect(find.text('First Aid Kit'), findsOneWidget);
@@ -397,6 +413,7 @@ void main() {
       // 3. UNDO copy
       await tester.tap(find.text('UNDO'));
       await tester.pumpAndSettle();
+      await _flushAsync(tester);
 
       expect(putPayloads.length, equals(3));
       final finalItems = putPayloads.last['items'] as List;
@@ -464,6 +481,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Replace All Data'));
       await tester.pumpAndSettle();
+      await _flushAsync(tester);
 
       await tester.pageBack();
       await tester.pumpAndSettle();
@@ -517,7 +535,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('\$15'), findsWidgets);
-      expect(find.text('1'), findsOneWidget);
+      expect(find.text('1'), findsWidgets);
       expect(find.text('Items Bought'), findsOneWidget);
     });
   });

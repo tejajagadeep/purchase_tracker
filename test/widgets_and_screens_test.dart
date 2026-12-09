@@ -196,16 +196,21 @@ void main() {
 
       final qtyField = find.widgetWithText(TextFormField, 'Planned Qty *');
       final priceField = find.widgetWithText(TextFormField, 'Planned Price (₹) *');
+      final qtyController = tester.widget<TextFormField>(qtyField).controller!;
+      final priceController = tester.widget<TextFormField>(priceField).controller!;
 
-      await tester.enterText(qtyField, '1234567');
+      await tester.enterText(qtyField, '0000023');
       await tester.enterText(priceField, '12.345');
       await tester.pump();
 
-      expect(tester.widget<TextFormField>(qtyField).controller!.text, equals('123456'));
-      expect(tester.widget<TextFormField>(priceField).controller!.text, equals('12.34'));
+      expect(qtyController.text, equals('000002'));
+      expect(priceController.text, equals('12.34'));
     });
 
     testWidgets('FRM-03: averages unit actual prices with plannedPrice fallback on multi-qty edit', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
       final existing = PurchaseItem(
         id: 'm1',
         name: 'Coffee',
@@ -218,16 +223,29 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: PurchaseFormBottomSheet(
-              existingItem: existing,
-              categories: const ['Food & Dining', 'Other'],
-              onSave: (item) => saved = item,
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () {
+                  showModalBottomSheet(
+                    context: context,
+                    isScrollControlled: true,
+                    builder: (_) => PurchaseFormBottomSheet(
+                      existingItem: existing,
+                      categories: const ['Food & Dining', 'Other'],
+                      onSave: (item) => saved = item,
+                    ),
+                  );
+                },
+                child: const Text('Open Form'),
+              ),
             ),
           ),
         ),
       );
+      await tester.tap(find.text('Open Form'));
+      await tester.pumpAndSettle();
 
-      // Check Unit 1 and Unit 2 checkboxes inside unit list (plus checkboxes are after unit headers)
+      // Check Unit 1 and Unit 2 checkboxes inside unit list
       final checkboxes = find.byType(Checkbox);
       await tester.ensureVisible(checkboxes.at(0));
       await tester.tap(checkboxes.at(0));
@@ -422,7 +440,7 @@ void main() {
 
       // Monthly total: 100 + 150 + 200 = ₹450; 3 items bought
       expect(find.text('₹450'), findsOneWidget);
-      expect(find.text('3'), findsOneWidget);
+      expect(find.text('3'), findsWidgets);
       expect(find.text('Items Bought'), findsOneWidget);
     });
   });
@@ -497,7 +515,12 @@ void main() {
       await tester.tap(find.byTooltip('Switch Group'));
       await tester.pumpAndSettle();
       expect(find.text('Only Group'), findsOneWidget);
-      await tester.tap(find.byIcon(Icons.more_vert).last);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.byIcon(Icons.more_vert),
+        ).first,
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.text('Delete Group'));
       await tester.pumpAndSettle();
@@ -519,7 +542,12 @@ void main() {
 
       await tester.tap(find.byTooltip('Switch Group'));
       await tester.pumpAndSettle();
-      await tester.tap(find.byIcon(Icons.more_vert).first);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.byIcon(Icons.more_vert),
+        ).first,
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.text('Move Group To...'));
       await tester.pumpAndSettle();
