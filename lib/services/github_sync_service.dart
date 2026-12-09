@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
@@ -44,6 +45,7 @@ class GitHubSyncService {
 
   static int _localMutationVersion = 0;
   static Future<void> _pushChain = Future<void>.value();
+  static Zone? _pushChainZone;
 
   static int get localMutationVersion => _localMutationVersion;
 
@@ -355,6 +357,11 @@ class GitHubSyncService {
     markLocalMutation();
     final creds = await loadCredentials();
     if (creds == null || !creds.autoSync) return false;
+
+    if (!identical(Zone.current, _pushChainZone)) {
+      _pushChainZone = Zone.current;
+      _pushChain = Future<void>.value();
+    }
 
     bool pushed = false;
     final completer = _pushChain.then((_) async {
