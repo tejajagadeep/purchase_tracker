@@ -5,10 +5,12 @@ import '../services/github_sync_service.dart';
 
 class BackupRestoreScreen extends StatefulWidget {
   final VoidCallback onDataRestored;
+  final GitHubSyncService? syncService;
 
   const BackupRestoreScreen({
     super.key,
     required this.onDataRestored,
+    this.syncService,
   });
 
   @override
@@ -17,7 +19,8 @@ class BackupRestoreScreen extends StatefulWidget {
 
 class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
   final BackupService _backupService = BackupService();
-  final GitHubSyncService _syncService = GitHubSyncService();
+  late final GitHubSyncService _syncService =
+      widget.syncService ?? GitHubSyncService();
   bool _isProcessing = false;
 
   Future<void> _saveToLocalStorage() async {

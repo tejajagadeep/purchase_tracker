@@ -8,7 +8,9 @@ import '../services/github_sync_service.dart';
 import '../utils/formatters.dart';
 
 class ManageTemplatesScreen extends StatefulWidget {
-  const ManageTemplatesScreen({super.key});
+  final GitHubSyncService? syncService;
+
+  const ManageTemplatesScreen({super.key, this.syncService});
 
   @override
   State<ManageTemplatesScreen> createState() => _ManageTemplatesScreenState();
@@ -16,7 +18,8 @@ class ManageTemplatesScreen extends StatefulWidget {
 
 class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
   final IPurchaseRepository _repository = PurchaseRepository();
-  final GitHubSyncService _syncService = GitHubSyncService();
+  late final GitHubSyncService _syncService =
+      widget.syncService ?? GitHubSyncService();
 
   List<PurchaseGroup> _templateGroups = [];
   PurchaseGroup? _selectedTemplate;

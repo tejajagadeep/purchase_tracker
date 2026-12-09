@@ -33,7 +33,9 @@ enum StatusFilter {
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  final GitHubSyncService? syncService;
+
+  const HomeScreen({super.key, this.syncService});
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -63,7 +65,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     RegExp(r'^\d{0,12}(\.\d{0,2})?'),
   );
   
-  final GitHubSyncService _syncService = GitHubSyncService();
+  late final GitHubSyncService _syncService =
+      widget.syncService ?? GitHubSyncService();
   bool _isCheckingAutoSync = false;
 
   @override
@@ -1985,6 +1988,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       context,
       MaterialPageRoute(
         builder: (context) => GitHubSyncScreen(
+          syncService: widget.syncService,
           onDataSynced: () {
             _loadData();
           },
@@ -2028,7 +2032,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (context) => const ManageTemplatesScreen(),
+        builder: (context) => ManageTemplatesScreen(
+          syncService: widget.syncService,
+        ),
       ),
     );
   }
@@ -2038,6 +2044,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       context,
       MaterialPageRoute(
         builder: (context) => BackupRestoreScreen(
+          syncService: widget.syncService,
           onDataRestored: () {
             _loadData();
           },
