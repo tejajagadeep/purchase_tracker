@@ -1,0 +1,567 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:purchase_tracker/models/purchase_group.dart';
+import 'package:purchase_tracker/models/purchase_item.dart';
+import 'package:purchase_tracker/repositories/purchase_repository.dart';
+import 'package:purchase_tracker/screens/github_sync_screen.dart';
+import 'package:purchase_tracker/services/github_sync_service.dart';
+import 'package:purchase_tracker/utils/formatters.dart';
+
+String _encodeGitHubFileResponse(Map<String, dynamic> payload, {String sha = 'sha_1'}) {
+  final jsonText = jsonEncode(payload);
+  final b64 = base64.encode(utf8.encode(jsonText));
+  return jsonEncode({
+    'sha': sha,
+    'size': utf8.encode(jsonText).length,
+    'content': b64,
+  });
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await CurrencyManager.saveCurrencySymbol('₹');
+  });
+
+  group('GitHubSyncService Unit & Conflict Tests', () {
+    test('GHS-01: fetchLatestIfAutoSync pulls web changes and replaces local data without pushing back', () async {
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'Local Old Group')]);
+      await repo.saveItems([
+        PurchaseItem(
+          id: 'i_local',
+          groupId: 'g1',
+          name: 'Helmet',
+          plannedPrice: 1500.0,
+          category: 'Riding Gear',
+        ),
+      ]);
+
+      final methodsCalled = <String>[];
+      final remotePayload = {
+        'app': 'Purchase Tracker',
+        'version': '2.3.5',
+        'groups': [
+          {
+            'id': 'g1',
+            'name': 'Web Updated Group',
+            'isTemplate': false,
+            'isPinned': false,
+            'createdAt': DateTime(2026, 1, 1).toIso8601String(),
+          }
+        ],
+        'subGroups': [],
+        'items': [
+          {
+            'id': 'i_local',
+            'groupId': 'g1',
+            'name': 'Helmet',
+            'quantity': 1,
+            'plannedPrice': 2200.0,
+            'actualPrice': 2000.0,
+            'category': 'Riding Gear',
+            'purchaseDates': [DateTime(2026, 12, 9).toIso8601String()],
+            'isCompleted': true,
+          }
+        ],
+        'categories': ['Riding Gear', 'Other'],
+      };
+
+      final client = MockClient((request) async {
+        methodsCalled.add(request.method);
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse(remotePayload, sha: 'sha_web'), 200);
+        }
+        return http.Response('Unexpected PUT', 500);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'user', repo: 'repo', token: 'pat_123', autoSync: true),
+      );
+
+      final updated = await syncService.fetchLatestIfAutoSync();
+      expect(updated, isTrue);
+      expect(methodsCalled, equals(['GET']));
+      expect((await repo.getGroups()).single.name, equals('Web Updated Group'));
+      final items = await repo.getItems();
+      expect(items.single.plannedPrice, equals(2200.0));
+      expect(items.single.isCompleted, isTrue);
+    });
+
+    test('GHS-02: fetchFromGitHub and pushToGitHub fail fast when offline', () async {
+      int httpCalls = 0;
+      final client = MockClient((_) async {
+        httpCalls++;
+        return http.Response('unexpected', 500);
+      });
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => false,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't');
+
+      await expectLater(
+        () => syncService.fetchFromGitHub(creds),
+        throwsA(predicate((e) => e.toString().contains('No internet connection'))),
+      );
+      await expectLater(
+        () => syncService.pushToGitHub(creds),
+        throwsA(predicate((e) => e.toString().contains('No internet connection'))),
+      );
+      expect(httpCalls, equals(0));
+    });
+
+    test('GHS-03: handles 401 unauthorized, 403 forbidden, and 404 not found appropriately', () async {
+      int statusToReturn = 401;
+      final client = MockClient((_) async => http.Response('err', statusToReturn));
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't');
+
+      statusToReturn = 401;
+      await expectLater(
+        () => syncService.fetchFromGitHub(creds),
+        throwsA(predicate((e) => e.toString().contains('401'))),
+      );
+
+      statusToReturn = 403;
+      await expectLater(
+        () => syncService.fetchFromGitHub(creds),
+        throwsA(predicate((e) => e.toString().contains('403'))),
+      );
+
+      statusToReturn = 404;
+      expect(await syncService.fetchFromGitHub(creds), isNull);
+    });
+
+    test('GHS-04: falls back to Git Blobs API when file is >1MB and content field is empty', () async {
+      final largePayload = {'groups': [], 'items': [{'id': 'big', 'name': 'Large', 'plannedPrice': 10}]};
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/contents/purchases.json')) {
+          return http.Response(
+            jsonEncode({'sha': 'blob_sha_1', 'size': 1200000, 'content': ''}),
+            200,
+          );
+        }
+        if (request.url.path.endsWith('/git/blobs/blob_sha_1')) {
+          expect(request.headers['Accept'], equals('application/vnd.github.raw+json'));
+          return http.Response(jsonEncode(largePayload), 200);
+        }
+        return http.Response('Not found', 404);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final result = await syncService.fetchFromGitHub(
+        GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't'),
+      );
+
+      expect(result?['_sha'], equals('blob_sha_1'));
+      expect((result?['items'] as List).single['id'], equals('big'));
+    });
+
+    test('GHS-05: marks 0-byte empty file cleanly as _empty so isRemoteEmpty returns true', () async {
+      final client = MockClient((_) async {
+        return http.Response(jsonEncode({'sha': 'sha_empty', 'size': 0, 'content': ''}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final res = await syncService.fetchFromGitHub(
+        GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't'),
+      );
+
+      expect(res, equals({'_empty': true, '_sha': 'sha_empty'}));
+      expect(GitHubSyncService.isRemoteEmpty(res), isTrue);
+      expect(GitHubSyncService.isRemoteEmpty(null), isTrue);
+      expect(GitHubSyncService.isRemoteEmpty({'groups': [], 'subGroups': [], 'items': []}), isTrue);
+    });
+
+    test('GHS-06: pushToGitHub retries 409 and 422 conflicts by re-fetching latest SHA', () async {
+      int getCount = 0;
+      int putCount = 0;
+      final shasSent = <String?>[];
+
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          getCount++;
+          return http.Response(
+            _encodeGitHubFileResponse({'groups': [], 'items': []}, sha: 'sha_$getCount'),
+            200,
+          );
+        }
+        if (request.method == 'PUT') {
+          putCount++;
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          shasSent.add(body['sha'] as String?);
+          if (putCount == 1) return http.Response('conflict', 409);
+          if (putCount == 2) return http.Response('stale', 422);
+          return http.Response(jsonEncode({'content': {'sha': 'sha_final'}}), 200);
+        }
+        return http.Response('err', 500);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final sha = await syncService.pushToGitHub(
+        GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't'),
+      );
+
+      expect(sha, equals('sha_final'));
+      expect(putCount, equals(3));
+      expect(shasSent, equals(['sha_1', 'sha_2', 'sha_3']));
+    });
+
+    test('GHS-07: pushToGitHub throws after exhausting 3 conflict retries', () async {
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse({'groups': []}, sha: 's1'), 200);
+        }
+        return http.Response('conflict', 409);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+
+      await expectLater(
+        () => syncService.pushToGitHub(GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't')),
+        throwsA(predicate((e) => e.toString().contains('Sync conflict (409)'))),
+      );
+    });
+
+    test('GHS-08: pushIfAutoSyncEnabled keeps changes strictly local when off, pushes when on', () async {
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'My Group')]);
+
+      int putCount = 0;
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse({'groups': [], 'items': []}, sha: 's1'), 200);
+        }
+        putCount++;
+        return http.Response(jsonEncode({'content': {'sha': 's2'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: false),
+      );
+      expect(await syncService.pushIfAutoSyncEnabled(), isFalse);
+      expect(putCount, equals(0));
+
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true),
+      );
+      expect(await syncService.pushIfAutoSyncEnabled(), isTrue);
+      expect(putCount, equals(1));
+    });
+
+    test('GHS-09: fetchLatestIfAutoSync skips overwriting local data if local mutation happens mid-fetch', () async {
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'Edited Locally')]);
+
+      final getStarted = Completer<void>();
+      final allowGetFinish = Completer<void>();
+
+      final client = MockClient((request) async {
+        getStarted.complete();
+        await allowGetFinish.future;
+        return http.Response(
+          _encodeGitHubFileResponse({
+            'groups': [{'id': 'g1', 'name': 'Stale Remote'}],
+            'subGroups': [],
+            'items': [],
+          }, sha: 's_remote'),
+          200,
+        );
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true),
+      );
+
+      final future = syncService.fetchLatestIfAutoSync();
+      await getStarted.future;
+      GitHubSyncService.markLocalMutation();
+      allowGetFinish.complete();
+
+      expect(await future, isFalse);
+      expect((await repo.getGroups()).single.name, equals('Edited Locally'));
+    });
+  });
+
+  group('GitHubSyncScreen Widget Tests', () {
+    testWidgets('GSS-01: validates required connection fields when form is empty', (tester) async {
+      final syncService = GitHubSyncService(
+        httpClient: MockClient((_) async => http.Response('err', 500)),
+        internetCheckerOverride: () async => true,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GitHubSyncScreen(onDataSynced: () {}, syncService: syncService),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Connect Private Repository'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Please enter GitHub username'), findsOneWidget);
+      expect(find.text('Please enter Personal Access Token'), findsOneWidget);
+    });
+
+    testWidgets('GSS-02: turning on Auto-Sync pushes local data immediately when repo is empty (404)', (tester) async {
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'Local Group')]);
+      await repo.saveItems([
+        PurchaseItem(id: 'i1', groupId: 'g1', name: 'Local Item', plannedPrice: 300.0, category: 'Other'),
+      ]);
+
+      String? uploadedContentJson;
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(jsonEncode({'message': 'Not Found'}), 404);
+        }
+        if (request.method == 'PUT') {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          uploadedContentJson = utf8.decode(base64.decode(body['content'] as String));
+          return http.Response(jsonEncode({'content': {'sha': 'sha_created'}}), 201);
+        }
+        return http.Response('Unexpected', 500);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'user', repo: 'repo', token: 'pat_123', autoSync: false),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(home: GitHubSyncScreen(onDataSynced: () {}, syncService: syncService)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Choose Sync Source'), findsNothing);
+      expect(uploadedContentJson, contains('Local Item'));
+      expect((await syncService.loadCredentials())?.autoSync, isTrue);
+    });
+
+    testWidgets('GSS-03: turning on Auto-Sync asks Repo vs Local and applies chosen Repo data', (tester) async {
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g_local', name: 'Local Only Group')]);
+      await repo.saveItems([
+        PurchaseItem(id: 'i_local', groupId: 'g_local', name: 'Local Item', plannedPrice: 100.0, category: 'Other'),
+      ]);
+
+      int putCount = 0;
+      final remotePayload = {
+        'app': 'Purchase Tracker',
+        'version': '2.3.5',
+        'groups': [
+          {'id': 'g_remote', 'name': 'Remote Repo Group', 'isTemplate': false, 'isPinned': false}
+        ],
+        'subGroups': [],
+        'items': [
+          {'id': 'i_remote', 'groupId': 'g_remote', 'name': 'Remote Item', 'quantity': 1, 'plannedPrice': 500.0, 'category': 'Other'}
+        ],
+        'categories': ['Other'],
+      };
+
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse(remotePayload, sha: 'sha_r'), 200);
+        }
+        putCount++;
+        return http.Response('Unexpected PUT', 500);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'user', repo: 'repo', token: 'pat_123', autoSync: false),
+      );
+
+      bool notifiedHome = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GitHubSyncScreen(onDataSynced: () => notifiedHome = true, syncService: syncService),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Choose Sync Source'), findsOneWidget);
+      await tester.tap(find.text('Enable Auto-Sync'));
+      await tester.pumpAndSettle();
+
+      expect(putCount, equals(0));
+      expect(notifiedHome, isTrue);
+      expect((await repo.getItems()).single.name, equals('Remote Item'));
+      expect((await syncService.loadCredentials())?.autoSync, isTrue);
+    });
+
+    testWidgets('GSS-04: turning on Auto-Sync and picking Local overwrites GitHub with local data', (tester) async {
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g_local', name: 'Local Group')]);
+      await repo.saveItems([
+        PurchaseItem(id: 'i_local', groupId: 'g_local', name: 'Local Keep', plannedPrice: 100.0, category: 'Other'),
+      ]);
+
+      String? uploadedJson;
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(
+            _encodeGitHubFileResponse({
+              'groups': [{'id': 'g_r', 'name': 'Remote'}],
+              'subGroups': [],
+              'items': [{'id': 'i_r', 'groupId': 'g_r', 'name': 'Remote Old', 'plannedPrice': 50}],
+            }, sha: 'sha_r'),
+            200,
+          );
+        }
+        if (request.method == 'PUT') {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          uploadedJson = utf8.decode(base64.decode(body['content'] as String));
+          return http.Response(jsonEncode({'content': {'sha': 'sha_new'}}), 200);
+        }
+        return http.Response('err', 500);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'user', repo: 'repo', token: 'pat_123', autoSync: false),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(home: GitHubSyncScreen(onDataSynced: () {}, syncService: syncService)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Pick Local Device Data'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Enable Auto-Sync'));
+      await tester.pumpAndSettle();
+
+      expect(uploadedJson, contains('Local Keep'));
+      expect(uploadedJson, isNot(contains('Remote Old')));
+      expect((await syncService.loadCredentials())?.autoSync, isTrue);
+    });
+
+    testWidgets('GSS-05: cancelling prompt or encountering fetch error leaves Auto-Sync OFF', (tester) async {
+      bool failNetwork = false;
+      final client = MockClient((_) async {
+        if (failNetwork) return http.Response('err', 401);
+        return http.Response(
+          _encodeGitHubFileResponse({
+            'groups': [{'id': 'g_r', 'name': 'Remote'}],
+            'items': [],
+          }, sha: 'sha_r'),
+          200,
+        );
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'user', repo: 'repo', token: 'pat_123', autoSync: false),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(home: GitHubSyncScreen(onDataSynced: () {}, syncService: syncService)),
+      );
+      await tester.pumpAndSettle();
+
+      // Cancel dialog
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect((await syncService.loadCredentials())?.autoSync, isFalse);
+
+      // Network/token error
+      failNetwork = true;
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
+      expect((await syncService.loadCredentials())?.autoSync, isFalse);
+      expect(find.textContaining('401'), findsOneWidget);
+    });
+
+    testWidgets('GSS-06: turning Auto-Sync OFF and disconnecting updates credentials locally', (tester) async {
+      int httpCalls = 0;
+      final syncService = GitHubSyncService(
+        httpClient: MockClient((_) async {
+          httpCalls++;
+          return http.Response('err', 500);
+        }),
+        internetCheckerOverride: () async => true,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'user', repo: 'repo', token: 'pat_123', autoSync: true),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(home: GitHubSyncScreen(onDataSynced: () {}, syncService: syncService)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
+      expect((await syncService.loadCredentials())?.autoSync, isFalse);
+      expect(httpCalls, equals(0));
+
+      await tester.tap(find.text('Disconnect Repository'));
+      await tester.pumpAndSettle();
+      expect(await syncService.loadCredentials(), isNull);
+      expect(find.widgetWithText(FilledButton, 'Connect Private Repository'), findsOneWidget);
+    });
+  });
+}
