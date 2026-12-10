@@ -94,7 +94,10 @@ class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
     if (_selectedTemplate == null) return;
     await _repository.saveItemsForGroup(_selectedTemplate!.id, _templateItems);
     try {
-      await _syncService.pushIfAutoSyncEnabled();
+      final result = await _syncService.pushIfAutoSyncEnabled();
+      if (result.mergedLocally && mounted) {
+        await _loadTemplates();
+      }
     } catch (_) {}
   }
 
@@ -418,7 +421,10 @@ class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
                   allGroups.add(newGroup);
                   await _repository.saveGroups(allGroups);
                   try {
-                    await _syncService.pushIfAutoSyncEnabled();
+                    final result = await _syncService.pushIfAutoSyncEnabled();
+                    if (result.mergedLocally && mounted) {
+                      await _loadTemplates();
+                    }
                   } catch (_) {}
                 });
 

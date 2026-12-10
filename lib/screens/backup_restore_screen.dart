@@ -120,16 +120,18 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     });
 
     if (success) {
+      bool mergedLocally = false;
       try {
-        await _syncService.pushIfAutoSyncEnabled();
+        final result = await _syncService.pushIfAutoSyncEnabled();
+        mergedLocally = result.mergedLocally;
       } catch (_) {}
       widget.onDataRestored();
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            merge
-                ? 'Data merged successfully!'
-                : 'Data restored successfully!',
+            mergedLocally
+                ? 'Data synced and merged with remote changes!'
+                : (merge ? 'Data merged successfully!' : 'Data restored successfully!'),
           ),
         ),
       );
@@ -229,13 +231,19 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                       _isProcessing = false;
                     });
                     if (success) {
+                      bool mergedLocally = false;
                       try {
-                        await _syncService.pushIfAutoSyncEnabled();
+                        final result = await _syncService.pushIfAutoSyncEnabled();
+                        mergedLocally = result.mergedLocally;
                       } catch (_) {}
                       widget.onDataRestored();
                       messenger.showSnackBar(
-                        const SnackBar(
-                          content: Text('Data restored successfully!'),
+                        SnackBar(
+                          content: Text(
+                            mergedLocally
+                                ? 'Data synced and merged with remote changes!'
+                                : 'Data restored successfully!',
+                          ),
                         ),
                       );
                     } else {

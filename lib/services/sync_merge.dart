@@ -449,6 +449,72 @@ class SyncMerge {
     return result;
   }
 
+  static ({
+    List<Map<String, dynamic>> groups,
+    List<Map<String, dynamic>> subGroups,
+    List<Map<String, dynamic>> items,
+  }) _enforceReferentialIntegrity(
+    List<Map<String, dynamic>> groups,
+    List<Map<String, dynamic>> subGroups,
+    List<Map<String, dynamic>> items,
+    String fallbackCreatedAt,
+  ) {
+    const defaultGroupId = 'bike_touring';
+    final validGroupIds = groups
+        .map((g) => (g['id'] ?? '').toString())
+        .where((id) => id.isNotEmpty)
+        .toSet();
+
+    final cleanedSubGroups = subGroups
+        .where((sg) => validGroupIds.contains((sg['groupId'] ?? '').toString()))
+        .toList();
+    final validSubGroupsById = <String, Map<String, dynamic>>{
+      for (final sg in cleanedSubGroups) (sg['id'] ?? '').toString(): sg,
+    };
+
+    final cleanedItems = items.map((item) {
+      final gId = (item['groupId'] ?? '').toString();
+      if (!validGroupIds.contains(gId)) {
+        if (!validGroupIds.contains(defaultGroupId)) {
+          groups.add({
+            'id': defaultGroupId,
+            'name': 'Main Purchase Group',
+            'description': 'Default purchase group',
+            'iconName': 'folder_outlined',
+            'targetBudget': null,
+            'isTemplate': false,
+            'isPinned': false,
+            'createdAt': fallbackCreatedAt,
+          });
+          validGroupIds.add(defaultGroupId);
+        }
+        return <String, dynamic>{
+          ...item,
+          'groupId': defaultGroupId,
+          'subGroupId': null,
+        };
+      }
+
+      if (item['subGroupId'] != null) {
+        final sg = validSubGroupsById[item['subGroupId'].toString()];
+        if (sg == null || (sg['groupId'] ?? '').toString() != gId) {
+          return <String, dynamic>{
+            ...item,
+            'subGroupId': null,
+          };
+        }
+      }
+
+      return item;
+    }).toList();
+
+    return (
+      groups: groups,
+      subGroups: cleanedSubGroups,
+      items: cleanedItems,
+    );
+  }
+
   /// Pure three-way merge for Purchase Tracker JSON snapshots.
   static Map<String, dynamic> threeWayMerge({
     Map<String, dynamic>? base,
@@ -474,6 +540,17 @@ class SyncMerge {
       _canonicalizeItem,
     );
 
+    final fallbackCreatedAt = (local['exportedAt'] ??
+            remote['exportedAt'] ??
+            DateTime.now().toIso8601String())
+        .toString();
+    final cleaned = _enforceReferentialIntegrity(
+      groupsRes.merged,
+      subGroupsRes.merged,
+      itemsRes.merged,
+      fallbackCreatedAt,
+    );
+
     final categories = _mergeCategories(base, local, remote, itemsRes.sources);
     final currencySymbol = _mergeCurrency(base, local, remote);
     final customCategoryIcons = _mergeCustomCategoryIcons(base, local, remote);
@@ -483,12 +560,12 @@ class SyncMerge {
       'app': local['app'] ?? remote['app'] ?? base?['app'] ?? AppConstants.appName,
       'version': local['version'] ?? remote['version'] ?? base?['version'] ?? AppConstants.appVersion,
       'exportedAt': local['exportedAt'] ?? remote['exportedAt'] ?? DateTime.now().toIso8601String(),
-      'groups': groupsRes.merged,
-      'subGroups': subGroupsRes.merged,
+      'groups': cleaned.groups,
+      'subGroups': cleaned.subGroups,
       'categories': categories,
       if (customCategoryIcons.isNotEmpty) 'customCategoryIcons': customCategoryIcons,
       'currencySymbol': currencySymbol,
-      'items': itemsRes.merged,
+      'items': cleaned.items,
     };
 
     for (final entry in unknownFields.entries) {

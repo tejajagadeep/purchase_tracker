@@ -142,10 +142,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _triggerAutoSyncPush() async {
+    bool mergedLocally = false;
     try {
-      await _syncService.pushIfAutoSyncEnabled();
+      final result = await _syncService.pushIfAutoSyncEnabled();
+      mergedLocally = result.mergedLocally;
     } catch (_) {}
-    await _refreshUnsyncedIndicator();
+    if (mergedLocally && mounted) {
+      await _loadData();
+    } else {
+      await _refreshUnsyncedIndicator();
+    }
   }
 
   @override

@@ -738,5 +738,102 @@ void main() {
       final pushedItem = (pushedPayload!['items'] as List).single as Map<String, dynamic>;
       expect(pushedItem['isCompleted'], isTrue);
     });
+
+    testWidgets('HOM-08: HomeScreen reloads merged data after conflict so a subsequent edit preserves remote changes', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final basePayload = {
+        'app': 'Purchase Tracker',
+        'version': '2.3.6',
+        'exportedAt': '2026-10-01T10:00:00.000',
+        'groups': [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false, 'createdAt': '2026-01-01T00:00:00.000'},
+        ],
+        'subGroups': [],
+        'categories': ['Other'],
+        'currencySymbol': '₹',
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Helmet Old', 'quantity': 1, 'plannedPrice': 2000.0, 'category': 'Other'},
+        ],
+      };
+
+      final remoteUpdatedPayload = {
+        ...basePayload,
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Helmet From Remote', 'quantity': 1, 'plannedPrice': 2500.0, 'category': 'Other'},
+        ],
+      };
+
+      int getCount = 0;
+      int putCount = 0;
+      Map<String, dynamic>? secondEditPushed;
+
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          getCount++;
+          if (getCount == 1) {
+            return http.Response(_encodeGitHubFileResponse(basePayload, sha: 'sha_1'), 200);
+          }
+          return http.Response(_encodeGitHubFileResponse(remoteUpdatedPayload, sha: 'sha_2'), 200);
+        }
+        putCount++;
+        if (putCount == 1) {
+          // Simulate conflict on first edit's PUT
+          return http.Response(jsonEncode({'message': 'conflict'}), 409);
+        }
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        final decoded = jsonDecode(utf8.decode(base64.decode(body['content'] as String)))
+            as Map<String, dynamic>;
+        if (putCount == 3) {
+          secondEditPushed = decoded;
+        }
+        return http.Response(jsonEncode({'content': {'sha': 'sha_${putCount + 2}'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true);
+      await syncService.saveCredentials(creds);
+      await syncService.syncWithResolution(
+        creds,
+        remoteData: {...basePayload, '_sha': 'sha_1'},
+        mode: ConflictResolution.useRemote,
+      );
+
+      final connectivityController = StreamController<List<ConnectivityResult>>.broadcast();
+      addTearDown(connectivityController.close);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomeScreen(
+            syncService: syncService,
+            connectivityStream: connectivityController.stream,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // First edit: toggle i2 (or i1) checkbox -> triggers conflict merge + reload
+      await tester.tap(find.byType(Checkbox).last);
+      await tester.pumpAndSettle();
+
+      // HomeScreen must now display the reloaded remote item name
+      expect(find.text('Helmet From Remote'), findsOneWidget);
+
+      // Second edit from HomeScreen: toggle i1 checkbox -> must preserve 'Helmet From Remote'
+      await tester.tap(find.byType(Checkbox).first);
+      await tester.pumpAndSettle();
+
+      expect(secondEditPushed, isNotNull);
+      final pushedItems = secondEditPushed!['items'] as List;
+      final helmet = pushedItems.firstWhere((x) => x['id'] == 'i2') as Map<String, dynamic>;
+      expect(helmet['name'], equals('Helmet From Remote'));
+      expect(helmet['plannedPrice'], equals(2500.0));
+    });
   });
 }

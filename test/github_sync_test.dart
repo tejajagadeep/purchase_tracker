@@ -224,11 +224,12 @@ void main() {
         httpClient: client,
         internetCheckerOverride: () async => true,
       );
-      final sha = await syncService.pushToGitHub(
+      final result = await syncService.pushToGitHub(
         GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't'),
       );
 
-      expect(sha, equals('sha_final'));
+      expect(result.sha, equals('sha_final'));
+      expect(result.pushed, isTrue);
       expect(putCount, equals(3));
       expect(shasSent, equals(['sha_1', 'sha_2', 'sha_3']));
     });
@@ -273,13 +274,13 @@ void main() {
       await syncService.saveCredentials(
         GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: false),
       );
-      expect(await syncService.pushIfAutoSyncEnabled(), isFalse);
+      expect((await syncService.pushIfAutoSyncEnabled()).pushed, isFalse);
       expect(putCount, equals(0));
 
       await syncService.saveCredentials(
         GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true),
       );
-      expect(await syncService.pushIfAutoSyncEnabled(), isTrue);
+      expect((await syncService.pushIfAutoSyncEnabled()).pushed, isTrue);
       expect(putCount, equals(1));
     });
 
@@ -437,9 +438,11 @@ void main() {
         i2,
       ]);
 
-      final newSha = await syncService.pushToGitHub(creds);
+      final pushResult = await syncService.pushToGitHub(creds);
 
-      expect(newSha, equals('sha_merged_3'));
+      expect(pushResult.sha, equals('sha_merged_3'));
+      expect(pushResult.pushed, isTrue);
+      expect(pushResult.mergedLocally, isTrue);
       // Direct PUT with persisted sha_base_1, then GET on 409, then PUT with sha_remote_2
       expect(requests, equals(['PUT', 'GET', 'PUT']));
       expect(putShas, equals(['sha_base_1', 'sha_remote_2']));
@@ -533,6 +536,133 @@ void main() {
         (pushedAfterReconnect!['items'] as List).map((i) => i['id']),
         containsAll(['i1', 'i_offline', 'i2']),
       );
+    });
+
+    test('GHS-14: repeated remote changes across conflict and subsequent sync preserve newest remote value via updated base snapshot', () async {
+      final basePayload = {
+        'app': 'Purchase Tracker',
+        'version': '2.3.6',
+        'exportedAt': '2026-10-01T10:00:00.000',
+        'groups': [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false, 'createdAt': '2026-01-01T00:00:00.000'},
+        ],
+        'subGroups': [],
+        'categories': ['Other'],
+        'currencySymbol': '₹',
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Helmet v1', 'quantity': 1, 'plannedPrice': 2000.0, 'category': 'Other'},
+        ],
+      };
+
+      final remoteV2 = {
+        ...basePayload,
+        'currencySymbol': '\$',
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Helmet v2', 'quantity': 1, 'plannedPrice': 2000.0, 'category': 'Other'},
+        ],
+      };
+
+      final remoteV3 = {
+        ...basePayload,
+        'currencySymbol': '€',
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Helmet v3', 'quantity': 1, 'plannedPrice': 2000.0, 'category': 'Other'},
+        ],
+      };
+
+      int getCount = 0;
+      int putCount = 0;
+      final putShas = <String?>[];
+      Map<String, dynamic>? finalPushed;
+
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          getCount++;
+          if (getCount == 1) {
+            return http.Response(_encodeGitHubFileResponse(remoteV2, sha: 'sha_2'), 200);
+          }
+          return http.Response(_encodeGitHubFileResponse(remoteV3, sha: 'sha_3'), 200);
+        }
+        putCount++;
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        putShas.add(body['sha'] as String?);
+        if (putCount <= 2) {
+          return http.Response(jsonEncode({'message': 'conflict'}), 409);
+        }
+        finalPushed = jsonDecode(utf8.decode(base64.decode(body['content'] as String)))
+            as Map<String, dynamic>;
+        return http.Response(jsonEncode({'content': {'sha': 'sha_4'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true);
+      await syncService.saveCredentials(creds);
+      await syncService.syncWithResolution(
+        creds,
+        remoteData: {...basePayload, '_sha': 'sha_1'},
+        mode: ConflictResolution.useRemote,
+      );
+
+      // Local edits i1 only
+      final repo = PurchaseRepository();
+      final items = await repo.getItems();
+      await repo.saveItems([
+        items.firstWhere((i) => i.id == 'i1').copyWith(plannedPrice: 1200.0),
+        items.firstWhere((i) => i.id == 'i2'),
+      ]);
+
+      final res = await syncService.pushToGitHub(creds);
+      expect(res.sha, equals('sha_4'));
+      expect(res.mergedLocally, isTrue);
+      expect(putShas, equals(['sha_1', 'sha_2', 'sha_3']));
+      expect(finalPushed, isNotNull);
+      expect(finalPushed!['currencySymbol'], equals('€'));
+      final finalItems = finalPushed!['items'] as List;
+      expect(finalItems.firstWhere((i) => i['id'] == 'i1')['plannedPrice'], equals(1200.0));
+      expect(finalItems.firstWhere((i) => i['id'] == 'i2')['name'], equals('Helmet v3'));
+      expect(await syncService.loadLastSyncedSha(), equals('sha_4'));
+    });
+
+    test('GHS-15: does not clear dirty flag when a concurrent local mutation happens during pushToGitHub', () async {
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'Trip')]);
+
+      final putStarted = Completer<void>();
+      final allowPutFinish = Completer<void>();
+
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse({'groups': [], 'items': []}, sha: 's1'), 200);
+        }
+        putStarted.complete();
+        await allowPutFinish.future;
+        return http.Response(jsonEncode({'content': {'sha': 's2'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true);
+      await syncService.saveCredentials(creds);
+      await syncService.setPendingChanges(true);
+
+      final pushFuture = syncService.pushToGitHub(creds);
+      await putStarted.future;
+
+      // Simulate concurrent local edit while PUT is in flight
+      GitHubSyncService.markLocalMutation();
+      allowPutFinish.complete();
+
+      final result = await pushFuture;
+      expect(result.pushed, isTrue);
+      expect(await syncService.hasPendingChanges(), isTrue);
     });
 
     test('GHS-09: fetchLatestIfAutoSync skips overwriting local data if local mutation happens mid-fetch', () async {

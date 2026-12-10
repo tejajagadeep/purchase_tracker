@@ -416,7 +416,10 @@ class _GitHubSyncScreenState extends State<GitHubSyncScreen> {
     });
 
     try {
-      await _syncService.pushToGitHub(_activeCredentials!);
+      final result = await _syncService.pushToGitHub(_activeCredentials!);
+      if (result.mergedLocally) {
+        widget.onDataSynced();
+      }
       setState(() {
         _isSyncing = false;
       });

@@ -9,6 +9,18 @@ import '../services/sync_merge.dart';
 
 enum ConflictResolution { merge, useRemote, useLocal }
 
+class GitHubPushResult {
+  final String sha;
+  final bool pushed;
+  final bool mergedLocally;
+
+  const GitHubPushResult({
+    this.sha = '',
+    this.pushed = false,
+    this.mergedLocally = false,
+  });
+}
+
 class GitHubSyncCredentials {
   final String owner;
   final String repo;
@@ -307,20 +319,28 @@ class GitHubSyncService {
   }
 
   /// Saves current local app data to purchases.json on GitHub with 409/422 SHA-conflict three-way merge retries.
-  Future<String> pushToGitHub(
+  Future<GitHubPushResult> pushToGitHub(
     GitHubSyncCredentials creds, {
     String? sha,
     bool skipIfUnchanged = true,
   }) async {
+    final int mutationVersionAtStart = _localMutationVersion;
     var backupData = await _backupService.createBackupData();
-    final lastSnapshot = await loadLastSyncedSnapshot();
+    var lastSnapshot = await loadLastSyncedSnapshot();
     String? currentSha = (sha != null && sha.isNotEmpty) ? sha : await loadLastSyncedSha();
+    bool mergedLocally = false;
 
     if (skipIfUnchanged &&
         lastSnapshot != null &&
         areSnapshotsEqualIgnoringExportedAt(backupData, lastSnapshot)) {
-      await setPendingChanges(false);
-      return currentSha ?? '';
+      if (_localMutationVersion == mutationVersionAtStart) {
+        await setPendingChanges(false);
+      }
+      return GitHubPushResult(
+        sha: currentSha ?? '',
+        pushed: false,
+        mergedLocally: false,
+      );
     }
 
     final hasInternet = await _hasInternetConnection();
@@ -365,8 +385,14 @@ class GitHubSyncService {
         final newSha = (resData['content']?['sha'] ?? '').toString();
         await saveLastSyncedSha(newSha);
         await saveLastSyncedSnapshot(backupData);
-        await setPendingChanges(false);
-        return newSha;
+        if (_localMutationVersion == mutationVersionAtStart) {
+          await setPendingChanges(false);
+        }
+        return GitHubPushResult(
+          sha: newSha,
+          pushed: true,
+          mergedLocally: mergedLocally,
+        );
       }
 
       if (response.statusCode == 409 || response.statusCode == 422) {
@@ -383,7 +409,22 @@ class GitHubSyncService {
               remote: cleanedRemote,
             );
             await _backupService.restoreFromRawJson(jsonEncode(merged), merge: false);
+            lastSnapshot = cleanedRemote;
+            await saveLastSyncedSha(currentSha);
+            await saveLastSyncedSnapshot(cleanedRemote);
             backupData = merged;
+            mergedLocally = true;
+
+            if (areSnapshotsEqualIgnoringExportedAt(merged, cleanedRemote)) {
+              if (_localMutationVersion == mutationVersionAtStart) {
+                await setPendingChanges(false);
+              }
+              return GitHubPushResult(
+                sha: currentSha ?? '',
+                pushed: false,
+                mergedLocally: true,
+              );
+            }
           }
           await Future.delayed(Duration(milliseconds: 250 * (attempt + 1)));
           continue;
@@ -476,10 +517,12 @@ class GitHubSyncService {
           remote: cleanedRemote,
         );
         await _backupService.restoreFromRawJson(jsonEncode(merged), merge: false);
+        await saveLastSyncedSha(remoteSha);
+        await saveLastSyncedSnapshot(cleanedRemote);
         if (areSnapshotsEqualIgnoringExportedAt(merged, cleanedRemote)) {
-          await saveLastSyncedSha(remoteSha);
-          await saveLastSyncedSnapshot(cleanedRemote);
-          await setPendingChanges(false);
+          if (_localMutationVersion == mutationBefore) {
+            await setPendingChanges(false);
+          }
         } else {
           await pushToGitHub(creds, sha: remoteSha, skipIfUnchanged: false);
         }
@@ -520,10 +563,12 @@ class GitHubSyncService {
 
   /// Pushes current local data directly when Auto-Sync is enabled.
   /// Serializes concurrent calls so rapid edits never overwrite newer state or race on SHA.
-  Future<bool> pushIfAutoSyncEnabled() async {
+  Future<GitHubPushResult> pushIfAutoSyncEnabled() async {
     markLocalMutation();
     final creds = await loadCredentials();
-    if (creds == null || !creds.autoSync) return false;
+    if (creds == null || !creds.autoSync) {
+      return const GitHubPushResult(pushed: false, mergedLocally: false);
+    }
 
     await setPendingChanges(true);
 
@@ -532,15 +577,14 @@ class GitHubSyncService {
       _pushChain = Future<void>.value();
     }
 
-    bool pushed = false;
+    GitHubPushResult result = const GitHubPushResult(pushed: false, mergedLocally: false);
     final completer = _pushChain.then((_) async {
       final latestCreds = await loadCredentials();
       if (latestCreds == null || !latestCreds.autoSync) return;
-      await pushToGitHub(latestCreds);
-      pushed = true;
+      result = await pushToGitHub(latestCreds);
     });
     _pushChain = completer.catchError((_) {});
     await completer;
-    return pushed;
+    return result;
   }
 }

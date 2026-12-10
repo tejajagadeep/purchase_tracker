@@ -237,5 +237,68 @@ void main() {
       final c = _makeSnapshot(groups: [{'id': 'g1', 'name': 'Trip Edited'}]);
       expect(SyncMerge.areSnapshotsEqualIgnoringExportedAt(a, c), isFalse);
     });
+
+    test('enforces referential integrity cleanup for orphaned subgroups and items while keeping valid entities untouched', () {
+      final base = _makeSnapshot(
+        groups: [
+          {'id': 'bike_touring', 'name': 'Main Purchase Group', 'isTemplate': false, 'isPinned': false},
+          {'id': 'g_del', 'name': 'Deleted Group', 'isTemplate': false, 'isPinned': false},
+          {'id': 'g_valid', 'name': 'Valid Group', 'isTemplate': false, 'isPinned': false},
+        ],
+        subGroups: [
+          {'id': 'sg_orphan_parent', 'groupId': 'g_del', 'name': 'Orphan SG', 'isPinned': false},
+          {'id': 'sg_del', 'groupId': 'g_valid', 'name': 'Deleted SG', 'isPinned': false},
+          {'id': 'sg_valid', 'groupId': 'g_valid', 'name': 'Valid SG', 'isPinned': false},
+        ],
+        items: [
+          {'id': 'i_valid', 'groupId': 'g_valid', 'subGroupId': 'sg_valid', 'name': 'Valid Item', 'plannedPrice': 100.0, 'category': 'Other'},
+        ],
+      );
+
+      final local = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        subGroups: List<Map<String, dynamic>>.from(base['subGroups'] as List),
+        items: [
+          ...(base['items'] as List).cast<Map<String, dynamic>>(),
+          {'id': 'i_orphan_group', 'groupId': 'g_del', 'subGroupId': 'sg_orphan_parent', 'name': 'Orphan Group Item', 'plannedPrice': 200.0, 'category': 'Other'},
+          {'id': 'i_orphan_sg', 'groupId': 'g_valid', 'subGroupId': 'sg_del', 'name': 'Orphan SG Item', 'plannedPrice': 300.0, 'category': 'Other'},
+        ],
+      );
+
+      final remote = _makeSnapshot(
+        groups: [
+          {'id': 'bike_touring', 'name': 'Main Purchase Group', 'isTemplate': false, 'isPinned': false},
+          {'id': 'g_valid', 'name': 'Valid Group', 'isTemplate': false, 'isPinned': false},
+        ],
+        subGroups: [
+          {'id': 'sg_valid', 'groupId': 'g_valid', 'name': 'Valid SG', 'isPinned': false},
+        ],
+        items: List<Map<String, dynamic>>.from(base['items'] as List),
+      );
+
+      final merged = SyncMerge.threeWayMerge(base: base, local: local, remote: remote);
+      final subGroups = merged['subGroups'] as List;
+      final items = merged['items'] as List;
+
+      // 1. Subgroup whose parent group was deleted is removed
+      expect(subGroups.any((sg) => sg['id'] == 'sg_orphan_parent'), isFalse);
+      expect(subGroups.map((sg) => sg['id']), equals(['sg_valid']));
+
+      // 2. Item whose parent group was deleted moves to default group ('bike_touring') with null subGroupId
+      final orphanGroupItem = items.firstWhere((i) => i['id'] == 'i_orphan_group') as Map<String, dynamic>;
+      expect(orphanGroupItem['groupId'], equals('bike_touring'));
+      expect(orphanGroupItem['subGroupId'], isNull);
+
+      // 3. Item whose parent subgroup was deleted moves to default subgroup (null)
+      final orphanSgItem = items.firstWhere((i) => i['id'] == 'i_orphan_sg') as Map<String, dynamic>;
+      expect(orphanSgItem['groupId'], equals('g_valid'));
+      expect(orphanSgItem['subGroupId'], isNull);
+
+      // 4 & 5. Valid entities remain unchanged
+      final validItem = items.firstWhere((i) => i['id'] == 'i_valid') as Map<String, dynamic>;
+      expect(validItem['groupId'], equals('g_valid'));
+      expect(validItem['subGroupId'], equals('sg_valid'));
+      expect(validItem['name'], equals('Valid Item'));
+    });
   });
 }
