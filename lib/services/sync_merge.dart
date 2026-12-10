@@ -449,6 +449,26 @@ class SyncMerge {
     return result;
   }
 
+  static Set<String> _collectTemplateGroupIds(
+    Map<String, dynamic>? base,
+    Map<String, dynamic> local,
+    Map<String, dynamic> remote,
+  ) {
+    final ids = <String>{};
+    for (final snapshot in [base, local, remote]) {
+      final rawGroups = snapshot?['groups'];
+      if (rawGroups is List) {
+        for (final g in rawGroups) {
+          if (g is Map && g['id'] != null && g['isTemplate'] == true) {
+            final id = g['id'].toString();
+            if (id.isNotEmpty) ids.add(id);
+          }
+        }
+      }
+    }
+    return ids;
+  }
+
   static ({
     List<Map<String, dynamic>> groups,
     List<Map<String, dynamic>> subGroups,
@@ -457,8 +477,9 @@ class SyncMerge {
     List<Map<String, dynamic>> groups,
     List<Map<String, dynamic>> subGroups,
     List<Map<String, dynamic>> items,
-    String fallbackCreatedAt,
-  ) {
+    String fallbackCreatedAt, {
+    Set<String> templateGroupIds = const <String>{},
+  }) {
     const defaultGroupId = 'bike_touring';
     final validGroupIds = groups
         .map((g) => (g['id'] ?? '').toString())
@@ -472,9 +493,13 @@ class SyncMerge {
       for (final sg in cleanedSubGroups) (sg['id'] ?? '').toString(): sg,
     };
 
-    final cleanedItems = items.map((item) {
+    final cleanedItems = <Map<String, dynamic>>[];
+    for (final item in items) {
       final gId = (item['groupId'] ?? '').toString();
       if (!validGroupIds.contains(gId)) {
+        if (templateGroupIds.contains(gId)) {
+          continue;
+        }
         if (!validGroupIds.contains(defaultGroupId)) {
           groups.add({
             'id': defaultGroupId,
@@ -488,25 +513,27 @@ class SyncMerge {
           });
           validGroupIds.add(defaultGroupId);
         }
-        return <String, dynamic>{
+        cleanedItems.add(<String, dynamic>{
           ...item,
           'groupId': defaultGroupId,
           'subGroupId': null,
-        };
+        });
+        continue;
       }
 
       if (item['subGroupId'] != null) {
         final sg = validSubGroupsById[item['subGroupId'].toString()];
         if (sg == null || (sg['groupId'] ?? '').toString() != gId) {
-          return <String, dynamic>{
+          cleanedItems.add(<String, dynamic>{
             ...item,
             'subGroupId': null,
-          };
+          });
+          continue;
         }
       }
 
-      return item;
-    }).toList();
+      cleanedItems.add(item);
+    }
 
     return (
       groups: groups,
@@ -544,11 +571,13 @@ class SyncMerge {
             remote['exportedAt'] ??
             DateTime.now().toIso8601String())
         .toString();
+    final templateGroupIds = _collectTemplateGroupIds(base, local, remote);
     final cleaned = _enforceReferentialIntegrity(
       groupsRes.merged,
       subGroupsRes.merged,
       itemsRes.merged,
       fallbackCreatedAt,
+      templateGroupIds: templateGroupIds,
     );
 
     final categories = _mergeCategories(base, local, remote, itemsRes.sources);

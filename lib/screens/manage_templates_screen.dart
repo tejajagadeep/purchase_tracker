@@ -93,12 +93,16 @@ class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
   Future<void> _saveTemplateItems() async {
     if (_selectedTemplate == null) return;
     await _repository.saveItemsForGroup(_selectedTemplate!.id, _templateItems);
+    bool mergedLocally = false;
     try {
       final result = await _syncService.pushIfAutoSyncEnabled();
-      if (result.mergedLocally && mounted) {
-        await _loadTemplates();
-      }
+      mergedLocally = result.mergedLocally;
+    } on GitHubPushException catch (e) {
+      mergedLocally = e.mergedLocally;
     } catch (_) {}
+    if (mergedLocally && mounted) {
+      await _loadTemplates();
+    }
   }
 
   void _showAddTemplateItemDialog() {
@@ -353,18 +357,27 @@ class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
 
     if (confirm == true) {
       await _repository.deleteGroup(groupToDelete.id);
+      bool mergedLocally = false;
       try {
-        await _syncService.pushIfAutoSyncEnabled();
+        final result = await _syncService.pushIfAutoSyncEnabled();
+        mergedLocally = result.mergedLocally;
+      } on GitHubPushException catch (e) {
+        mergedLocally = e.mergedLocally;
       } catch (_) {}
-      final groups = await _repository.getTemplateGroups();
-      setState(() {
-        _templateGroups = groups;
-        _selectedTemplate = groups.isNotEmpty ? groups.first : null;
-      });
-      if (groups.isNotEmpty) {
-        await _selectTemplate(groups.first);
-      } else {
+      if (mergedLocally && mounted) {
         await _loadTemplates();
+      } else {
+        final groups = await _repository.getTemplateGroups();
+        if (!mounted) return;
+        setState(() {
+          _templateGroups = groups;
+          _selectedTemplate = groups.isNotEmpty ? groups.first : null;
+        });
+        if (groups.isNotEmpty) {
+          await _selectTemplate(groups.first);
+        } else {
+          await _loadTemplates();
+        }
       }
       messenger.showSnackBar(
         SnackBar(content: Text('Deleted template preset "${groupToDelete.name}".')),
@@ -420,12 +433,16 @@ class _ManageTemplatesScreenState extends State<ManageTemplatesScreen> {
                 _repository.getGroups(includeTemplates: true).then((allGroups) async {
                   allGroups.add(newGroup);
                   await _repository.saveGroups(allGroups);
+                  bool mergedLocally = false;
                   try {
                     final result = await _syncService.pushIfAutoSyncEnabled();
-                    if (result.mergedLocally && mounted) {
-                      await _loadTemplates();
-                    }
+                    mergedLocally = result.mergedLocally;
+                  } on GitHubPushException catch (e) {
+                    mergedLocally = e.mergedLocally;
                   } catch (_) {}
+                  if (mergedLocally && mounted) {
+                    await _loadTemplates();
+                  }
                 });
 
                 Navigator.pop(context);

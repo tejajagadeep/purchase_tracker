@@ -21,6 +21,16 @@ class GitHubPushResult {
   });
 }
 
+class GitHubPushException implements Exception {
+  final Object cause;
+  final bool mergedLocally;
+
+  const GitHubPushException(this.cause, {this.mergedLocally = false});
+
+  @override
+  String toString() => cause.toString();
+}
+
 class GitHubSyncCredentials {
   final String owner;
   final String repo;
@@ -352,98 +362,106 @@ class GitHubSyncService {
       '$_apiBase/repos/${Uri.encodeComponent(creds.owner.trim())}/${Uri.encodeComponent(creds.repo.trim())}/contents/$_filePath',
     );
 
-    for (int attempt = 0; attempt <= _maxConflictRetries; attempt++) {
-      if (currentSha == null || currentSha.isEmpty) {
-        final existing = await fetchFromGitHub(creds);
-        currentSha = existing?['_sha'] as String?;
-      }
-
-      final jsonString = const JsonEncoder.withIndent('  ').convert(backupData);
-      final base64Content = base64.encode(utf8.encode(jsonString));
-
-      final body = {
-        'message': 'Update purchases.json from Purchase Tracker App',
-        'content': base64Content,
-        if (currentSha != null && currentSha.isNotEmpty) 'sha': currentSha,
-      };
-
-      http.Response response;
-      try {
-        response = await _client
-            .put(
-              url,
-              headers: _buildHeaders(creds.token.trim()),
-              body: jsonEncode(body),
-            )
-            .timeout(const Duration(seconds: 15));
-      } catch (_) {
-        throw Exception('Network timeout or error while pushing to GitHub. Please check your internet connection.');
-      }
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final resData = jsonDecode(response.body);
-        final newSha = (resData['content']?['sha'] ?? '').toString();
-        await saveLastSyncedSha(newSha);
-        await saveLastSyncedSnapshot(backupData);
-        if (_localMutationVersion == mutationVersionAtStart) {
-          await setPendingChanges(false);
+    try {
+      for (int attempt = 0; attempt <= _maxConflictRetries; attempt++) {
+        if (currentSha == null || currentSha.isEmpty) {
+          final existing = await fetchFromGitHub(creds);
+          currentSha = existing?['_sha'] as String?;
         }
-        return GitHubPushResult(
-          sha: newSha,
-          pushed: true,
-          mergedLocally: mergedLocally,
-        );
-      }
 
-      if (response.statusCode == 409 || response.statusCode == 422) {
-        if (attempt < _maxConflictRetries) {
-          final latestRemote = await fetchFromGitHub(creds);
-          currentSha = latestRemote?['_sha'] as String?;
-          if (latestRemote != null && !isRemoteEmpty(latestRemote)) {
-            final cleanedRemote = Map<String, dynamic>.from(latestRemote)
-              ..remove('_sha')
-              ..remove('_empty');
-            final merged = SyncMerge.threeWayMerge(
-              base: lastSnapshot,
-              local: backupData,
-              remote: cleanedRemote,
-            );
-            await _backupService.restoreFromRawJson(jsonEncode(merged), merge: false);
-            lastSnapshot = cleanedRemote;
-            await saveLastSyncedSha(currentSha);
-            await saveLastSyncedSnapshot(cleanedRemote);
-            backupData = merged;
-            mergedLocally = true;
+        final jsonString = const JsonEncoder.withIndent('  ').convert(backupData);
+        final base64Content = base64.encode(utf8.encode(jsonString));
 
-            if (areSnapshotsEqualIgnoringExportedAt(merged, cleanedRemote)) {
-              if (_localMutationVersion == mutationVersionAtStart) {
-                await setPendingChanges(false);
-              }
-              return GitHubPushResult(
-                sha: currentSha ?? '',
-                pushed: false,
-                mergedLocally: true,
-              );
-            }
+        final body = {
+          'message': 'Update purchases.json from Purchase Tracker App',
+          'content': base64Content,
+          if (currentSha != null && currentSha.isNotEmpty) 'sha': currentSha,
+        };
+
+        http.Response response;
+        try {
+          response = await _client
+              .put(
+                url,
+                headers: _buildHeaders(creds.token.trim()),
+                body: jsonEncode(body),
+              )
+              .timeout(const Duration(seconds: 15));
+        } catch (_) {
+          throw Exception('Network timeout or error while pushing to GitHub. Please check your internet connection.');
+        }
+
+        if (response.statusCode == 200 || response.statusCode == 201) {
+          final resData = jsonDecode(response.body);
+          final newSha = (resData['content']?['sha'] ?? '').toString();
+          await saveLastSyncedSha(newSha);
+          await saveLastSyncedSnapshot(backupData);
+          if (_localMutationVersion == mutationVersionAtStart) {
+            await setPendingChanges(false);
           }
-          await Future.delayed(Duration(milliseconds: 250 * (attempt + 1)));
-          continue;
+          return GitHubPushResult(
+            sha: newSha,
+            pushed: true,
+            mergedLocally: mergedLocally,
+          );
         }
-        throw Exception('Sync conflict (${response.statusCode}). Please try syncing again.');
+
+        if (response.statusCode == 409 || response.statusCode == 422) {
+          if (attempt < _maxConflictRetries) {
+            final latestRemote = await fetchFromGitHub(creds);
+            currentSha = latestRemote?['_sha'] as String?;
+            if (latestRemote != null && !isRemoteEmpty(latestRemote)) {
+              final cleanedRemote = Map<String, dynamic>.from(latestRemote)
+                ..remove('_sha')
+                ..remove('_empty');
+              backupData = await _backupService.createBackupData();
+              final merged = SyncMerge.threeWayMerge(
+                base: lastSnapshot,
+                local: backupData,
+                remote: cleanedRemote,
+              );
+              await _backupService.restoreFromRawJson(jsonEncode(merged), merge: false);
+              lastSnapshot = cleanedRemote;
+              backupData = merged;
+              mergedLocally = true;
+              await saveLastSyncedSha(currentSha);
+              await saveLastSyncedSnapshot(cleanedRemote);
+
+              if (areSnapshotsEqualIgnoringExportedAt(merged, cleanedRemote)) {
+                if (_localMutationVersion == mutationVersionAtStart) {
+                  await setPendingChanges(false);
+                }
+                return GitHubPushResult(
+                  sha: currentSha ?? '',
+                  pushed: false,
+                  mergedLocally: true,
+                );
+              }
+            }
+            await Future.delayed(Duration(milliseconds: 250 * (attempt + 1)));
+            continue;
+          }
+          throw Exception('Sync conflict (${response.statusCode}). Please try syncing again.');
+        }
+
+        if (response.statusCode == 401) {
+          throw Exception('Invalid or expired GitHub token (401).');
+        }
+
+        if (response.statusCode == 403 || response.statusCode == 404) {
+          throw Exception('Write permission error (${response.statusCode}). Ensure token has "Contents: Read and write" access.');
+        }
+
+        throw Exception('Failed to save to GitHub (${response.statusCode}): ${response.body}');
       }
 
-      if (response.statusCode == 401) {
-        throw Exception('Invalid or expired GitHub token (401).');
+      throw Exception('Failed to save to GitHub after conflict retries.');
+    } catch (e) {
+      if (mergedLocally && e is! GitHubPushException) {
+        throw GitHubPushException(e, mergedLocally: true);
       }
-
-      if (response.statusCode == 403 || response.statusCode == 404) {
-        throw Exception('Write permission error (${response.statusCode}). Ensure token has "Contents: Read and write" access.');
-      }
-
-      throw Exception('Failed to save to GitHub (${response.statusCode}): ${response.body}');
+      rethrow;
     }
-
-    throw Exception('Failed to save to GitHub after conflict retries.');
   }
 
   /// Connects to GitHub with explicit conflict resolution mode

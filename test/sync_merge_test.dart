@@ -300,5 +300,44 @@ void main() {
       expect(validItem['subGroupId'], equals('sg_valid'));
       expect(validItem['name'], equals('Valid Item'));
     });
+
+    test('SM-09: drops orphaned items whose deleted parent group was a template group', () {
+      final base = _makeSnapshot(
+        groups: [
+          {'id': 'bike_touring', 'name': 'Main Purchase Group', 'isTemplate': false, 'isPinned': false},
+          {'id': 'tpl_del', 'name': 'Deleted Template', 'isTemplate': true, 'isPinned': false},
+          {'id': 'g_del', 'name': 'Deleted Regular', 'isTemplate': false, 'isPinned': false},
+        ],
+        items: [
+          {'id': 'i_tpl', 'groupId': 'tpl_del', 'name': 'Template Item', 'quantity': 1, 'plannedPrice': 100.0, 'category': 'Other'},
+        ],
+      );
+
+      final local = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        items: [
+          // Local modifies i_tpl and adds an item under g_del
+          {'id': 'i_tpl', 'groupId': 'tpl_del', 'name': 'Template Item Edited', 'quantity': 2, 'plannedPrice': 100.0, 'category': 'Other'},
+          {'id': 'i_reg_orphan', 'groupId': 'g_del', 'name': 'Regular Orphan', 'quantity': 1, 'plannedPrice': 50.0, 'category': 'Other'},
+        ],
+      );
+
+      final remote = _makeSnapshot(
+        groups: [
+          {'id': 'bike_touring', 'name': 'Main Purchase Group', 'isTemplate': false, 'isPinned': false},
+        ],
+        items: [],
+      );
+
+      final merged = SyncMerge.threeWayMerge(base: base, local: local, remote: remote);
+      final items = merged['items'] as List;
+
+      // Orphaned template item must be dropped, not moved to bike_touring
+      expect(items.any((i) => i['id'] == 'i_tpl'), isFalse);
+
+      // Orphaned regular item still falls back to bike_touring
+      final regularOrphan = items.firstWhere((i) => i['id'] == 'i_reg_orphan') as Map<String, dynamic>;
+      expect(regularOrphan['groupId'], equals('bike_touring'));
+    });
   });
 }

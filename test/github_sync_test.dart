@@ -665,6 +665,103 @@ void main() {
       expect(await syncService.hasPendingChanges(), isTrue);
     });
 
+    test('GHS-16: repository edit saved while PUT is in flight survives a 409 conflict merge', () async {
+      final basePayload = {
+        'app': 'Purchase Tracker',
+        'version': '2.3.6',
+        'exportedAt': '2026-10-01T10:00:00.000',
+        'groups': [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false, 'createdAt': '2026-01-01T00:00:00.000'},
+        ],
+        'subGroups': [],
+        'categories': ['Other'],
+        'currencySymbol': '₹',
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Helmet Old', 'quantity': 1, 'plannedPrice': 2000.0, 'category': 'Other'},
+        ],
+      };
+
+      final remoteUpdatedPayload = {
+        ...basePayload,
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Helmet Remote Updated', 'quantity': 1, 'plannedPrice': 2500.0, 'category': 'Other'},
+        ],
+      };
+
+      final firstPutStarted = Completer<void>();
+      final allowFirstPutFinish = Completer<void>();
+      int putCount = 0;
+      Map<String, dynamic>? finalPushed;
+
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse(remoteUpdatedPayload, sha: 'sha_remote_2'), 200);
+        }
+        putCount++;
+        if (putCount == 1) {
+          firstPutStarted.complete();
+          await allowFirstPutFinish.future;
+          return http.Response(jsonEncode({'message': 'conflict'}), 409);
+        }
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        finalPushed = jsonDecode(utf8.decode(base64.decode(body['content'] as String)))
+            as Map<String, dynamic>;
+        return http.Response(jsonEncode({'content': {'sha': 'sha_merged_3'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true);
+      await syncService.saveCredentials(creds);
+      await syncService.syncWithResolution(
+        creds,
+        remoteData: {...basePayload, '_sha': 'sha_base_1'},
+        mode: ConflictResolution.useRemote,
+      );
+
+      final repo = PurchaseRepository();
+      final initialItems = await repo.getItems();
+      await repo.saveItems([
+        initialItems.firstWhere((i) => i.id == 'i1').copyWith(plannedPrice: 1200.0),
+        initialItems.firstWhere((i) => i.id == 'i2'),
+      ]);
+
+      final pushFuture = syncService.pushToGitHub(creds);
+      await firstPutStarted.future;
+
+      // Save another local edit to the repository while the initial PUT is still in flight
+      final currentItems = await repo.getItems();
+      await repo.saveItems([
+        ...currentItems,
+        PurchaseItem(
+          id: 'i3',
+          groupId: 'g1',
+          name: 'In-Flight Addition',
+          plannedPrice: 450.0,
+          category: 'Other',
+        ),
+      ]);
+      allowFirstPutFinish.complete();
+
+      final result = await pushFuture;
+      expect(result.pushed, isTrue);
+      expect(result.mergedLocally, isTrue);
+      expect(finalPushed, isNotNull);
+
+      final pushedItems = finalPushed!['items'] as List;
+      expect(pushedItems.firstWhere((x) => x['id'] == 'i1')['plannedPrice'], equals(1200.0));
+      expect(pushedItems.firstWhere((x) => x['id'] == 'i2')['name'], equals('Helmet Remote Updated'));
+      expect(pushedItems.any((x) => x['id'] == 'i3' && x['name'] == 'In-Flight Addition'), isTrue);
+
+      final persistedItems = await repo.getItems();
+      expect(persistedItems.any((i) => i.id == 'i3' && i.name == 'In-Flight Addition'), isTrue);
+      expect(persistedItems.any((i) => i.id == 'i2' && i.name == 'Helmet Remote Updated'), isTrue);
+    });
+
     test('GHS-09: fetchLatestIfAutoSync skips overwriting local data if local mutation happens mid-fetch', () async {
       final repo = PurchaseRepository();
       await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'Edited Locally')]);

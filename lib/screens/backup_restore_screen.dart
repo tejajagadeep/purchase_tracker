@@ -124,6 +124,8 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
       try {
         final result = await _syncService.pushIfAutoSyncEnabled();
         mergedLocally = result.mergedLocally;
+      } on GitHubPushException catch (e) {
+        mergedLocally = e.mergedLocally;
       } catch (_) {}
       widget.onDataRestored();
       messenger.showSnackBar(
@@ -235,6 +237,8 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                       try {
                         final result = await _syncService.pushIfAutoSyncEnabled();
                         mergedLocally = result.mergedLocally;
+                      } on GitHubPushException catch (e) {
+                        mergedLocally = e.mergedLocally;
                       } catch (_) {}
                       widget.onDataRestored();
                       messenger.showSnackBar(

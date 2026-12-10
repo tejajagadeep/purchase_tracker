@@ -146,6 +146,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     try {
       final result = await _syncService.pushIfAutoSyncEnabled();
       mergedLocally = result.mergedLocally;
+    } on GitHubPushException catch (e) {
+      mergedLocally = e.mergedLocally;
     } catch (_) {}
     if (mergedLocally && mounted) {
       await _loadData();
