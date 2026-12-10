@@ -25,9 +25,12 @@ class _ManageCategoriesScreenState extends State<ManageCategoriesScreen> {
     _categories = List<String>.from(widget.currentCategories);
   }
 
-  void _saveAndNotify({String? oldName, String? newName}) {
-    CategoryManager.saveCategories(_categories);
-    widget.onCategoriesUpdated(_categories, oldName, newName);
+  Future<void> _saveAndNotify({String? oldName, String? newName}) async {
+    await CategoryManager.saveCategories(_categories);
+    final res = widget.onCategoriesUpdated(_categories, oldName, newName);
+    if (res is Future) {
+      await res;
+    }
   }
 
   void _showIconPickerDialog(String category, IconData currentIcon) {
@@ -53,7 +56,7 @@ class _ManageCategoriesScreenState extends State<ManageCategoriesScreen> {
                 onTap: () async {
                   await CategoryManager.saveCategoryIcon(category, icon);
                   setState(() {});
-                  _saveAndNotify();
+                  await _saveAndNotify();
                   nav.pop();
                 },
                 borderRadius: BorderRadius.circular(8),
@@ -120,15 +123,18 @@ class _ManageCategoriesScreenState extends State<ManageCategoriesScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () {
+            onPressed: () async {
               if (formKey.currentState!.validate()) {
                 final newName = controller.text.trim();
+                final nav = Navigator.of(context);
+                final messenger = ScaffoldMessenger.of(context);
                 setState(() {
                   _categories.add(newName);
                 });
-                _saveAndNotify();
-                Navigator.pop(context);
-                ScaffoldMessenger.of(context).showSnackBar(
+                await CategoryManager.recreateCategory(newName);
+                await _saveAndNotify();
+                nav.pop();
+                messenger.showSnackBar(
                   SnackBar(content: Text('Category "$newName" added!')),
                 );
               }
@@ -177,19 +183,22 @@ class _ManageCategoriesScreenState extends State<ManageCategoriesScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () {
+            onPressed: () async {
               if (formKey.currentState!.validate()) {
                 final newName = controller.text.trim();
+                final nav = Navigator.of(context);
+                final messenger = ScaffoldMessenger.of(context);
                 if (newName != oldName) {
                   setState(() {
                     _categories[index] = newName;
                   });
-                  _saveAndNotify(oldName: oldName, newName: newName);
-                  ScaffoldMessenger.of(context).showSnackBar(
+                  await CategoryManager.renameCategory(oldName, newName);
+                  await _saveAndNotify(oldName: oldName, newName: newName);
+                  messenger.showSnackBar(
                     SnackBar(content: Text('Updated to "$newName"')),
                   );
                 }
-                Navigator.pop(context);
+                nav.pop();
               }
             },
             child: const Text('Save'),
@@ -222,16 +231,19 @@ class _ManageCategoriesScreenState extends State<ManageCategoriesScreen> {
             child: const Text('Cancel'),
           ),
           TextButton(
-            onPressed: () {
+            onPressed: () async {
+              final nav = Navigator.of(context);
+              final messenger = ScaffoldMessenger.of(context);
               setState(() {
                 _categories.removeAt(index);
               });
               final fallbackCat = _categories.contains('Other')
                   ? 'Other'
                   : _categories.first;
-              _saveAndNotify(oldName: catName, newName: fallbackCat);
-              Navigator.pop(context);
-              ScaffoldMessenger.of(context).showSnackBar(
+              await CategoryManager.deleteCategory(catName, fallbackCat);
+              await _saveAndNotify(oldName: catName, newName: fallbackCat);
+              nav.pop();
+              messenger.showSnackBar(
                 SnackBar(content: Text('Deleted "$catName"')),
               );
             },
@@ -259,13 +271,16 @@ class _ManageCategoriesScreenState extends State<ManageCategoriesScreen> {
             child: const Text('Cancel'),
           ),
           TextButton(
-            onPressed: () {
+            onPressed: () async {
+              final nav = Navigator.of(context);
+              final messenger = ScaffoldMessenger.of(context);
               setState(() {
                 _categories = List<String>.from(CategoryConstants.defaultCategories);
               });
-              _saveAndNotify();
-              Navigator.pop(context);
-              ScaffoldMessenger.of(context).showSnackBar(
+              await CategoryManager.resetCategoryTracking();
+              await _saveAndNotify();
+              nav.pop();
+              messenger.showSnackBar(
                 const SnackBar(content: Text('Categories reset to default!')),
               );
             },

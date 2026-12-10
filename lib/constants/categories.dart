@@ -192,24 +192,305 @@ class CategoryManager {
   static const String _categoriesKey = 'custom_categories_v1';
   static const String _categoryIconsKey = 'custom_category_icons_v1';
   static const String _categoryIconKeysFallbackKey = 'custom_category_icon_keys_v1';
+  static const String _categoryRenamesKey = 'custom_category_renames_v1';
+  static const String _removedDefaultsKey = 'removed_default_categories_v1';
+
+  static Map<String, String> resolveRenameChains(Map<String, String> rawRenames) {
+    final cleaned = <String, String>{};
+    rawRenames.forEach((k, v) {
+      final key = k.trim();
+      final val = v.trim();
+      if (key.isNotEmpty && val.isNotEmpty && key != val) {
+        cleaned[key] = val;
+      }
+    });
+
+    final resolved = <String, String>{};
+    for (final startKey in cleaned.keys) {
+      String cur = startKey;
+      final visited = <String>{cur};
+      while (cleaned.containsKey(cur)) {
+        final next = cleaned[cur]!;
+        if (next.isEmpty || next == cur || visited.contains(next)) {
+          break;
+        }
+        visited.add(next);
+        cur = next;
+      }
+      if (cur != startKey) {
+        resolved[startKey] = cur;
+      }
+    }
+    return resolved;
+  }
+
+  static Future<Map<String, String>> loadCategoryRenames({SharedPreferences? prefs}) async {
+    try {
+      final p = prefs ?? await SharedPreferences.getInstance();
+      final raw = p.getString(_categoryRenamesKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          final map = <String, String>{};
+          decoded.forEach((k, v) {
+            final key = k.toString().trim();
+            final val = v?.toString().trim() ?? '';
+            if (key.isNotEmpty && val.isNotEmpty && key != val) {
+              map[key] = val;
+            }
+          });
+          return map;
+        }
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  static Future<void> saveCategoryRenames(
+    Map<String, String> renames, {
+    SharedPreferences? prefs,
+  }) async {
+    try {
+      final p = prefs ?? await SharedPreferences.getInstance();
+      final clean = <String, String>{};
+      renames.forEach((k, v) {
+        final key = k.trim();
+        final val = v.trim();
+        if (key.isNotEmpty && val.isNotEmpty && key != val) {
+          clean[key] = val;
+        }
+      });
+      if (clean.isEmpty) {
+        await p.remove(_categoryRenamesKey);
+      } else {
+        await p.setString(_categoryRenamesKey, jsonEncode(clean));
+      }
+    } catch (_) {}
+  }
+
+  static Future<List<String>> loadRemovedDefaultCategories({SharedPreferences? prefs}) async {
+    try {
+      final p = prefs ?? await SharedPreferences.getInstance();
+      final raw = p.getString(_removedDefaultsKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          final seen = <String>{};
+          final list = <String>[];
+          for (final e in decoded) {
+            final s = e.toString().trim();
+            if (s.isNotEmpty && seen.add(s)) {
+              list.add(s);
+            }
+          }
+          list.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+          return list;
+        }
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  static Future<void> saveRemovedDefaultCategories(
+    List<String> removed, {
+    SharedPreferences? prefs,
+  }) async {
+    try {
+      final p = prefs ?? await SharedPreferences.getInstance();
+      final seen = <String>{};
+      final clean = <String>[];
+      for (final e in removed) {
+        final s = e.trim();
+        if (s.isNotEmpty && seen.add(s)) {
+          clean.add(s);
+        }
+      }
+      clean.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+      if (clean.isEmpty) {
+        await p.remove(_removedDefaultsKey);
+      } else {
+        await p.setString(_removedDefaultsKey, jsonEncode(clean));
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> _moveOrDeleteCategoryIcon(
+    String oldName,
+    String? newName, {
+    SharedPreferences? prefs,
+  }) async {
+    try {
+      final p = prefs ?? await SharedPreferences.getInstance();
+      final Map<String, int> intMap = {};
+      final String? rawInt = p.getString(_categoryIconsKey);
+      if (rawInt != null && rawInt.isNotEmpty) {
+        final decoded = jsonDecode(rawInt);
+        if (decoded is Map) {
+          decoded.forEach((k, v) {
+            if (v is int) intMap[k.toString()] = v;
+          });
+        }
+      }
+
+      final Map<String, dynamic> fallbackMap = {};
+      final String? rawFallback = p.getString(_categoryIconKeysFallbackKey);
+      if (rawFallback != null && rawFallback.isNotEmpty) {
+        final decoded = jsonDecode(rawFallback);
+        if (decoded is Map) {
+          decoded.forEach((k, v) {
+            if (v != null) fallbackMap[k.toString()] = v;
+          });
+        }
+      }
+
+      if (newName != null && newName.isNotEmpty && oldName != newName) {
+        if (intMap.containsKey(oldName)) {
+          intMap[newName] = intMap[oldName]!;
+          fallbackMap.remove(newName);
+        } else if (fallbackMap.containsKey(oldName)) {
+          fallbackMap[newName] = fallbackMap[oldName];
+          intMap.remove(newName);
+        }
+      }
+      intMap.remove(oldName);
+      fallbackMap.remove(oldName);
+
+      if (intMap.isEmpty) {
+        await p.remove(_categoryIconsKey);
+      } else {
+        await p.setString(_categoryIconsKey, jsonEncode(intMap));
+      }
+      if (fallbackMap.isEmpty) {
+        await p.remove(_categoryIconKeysFallbackKey);
+      } else {
+        await p.setString(_categoryIconKeysFallbackKey, jsonEncode(fallbackMap));
+      }
+      CategoryConstants.setCustomIcons(intMap);
+    } catch (_) {}
+  }
+
+  /// Tracks a category rename (chaining, cycle prevention, default tracking, and icon move).
+  static Future<void> renameCategory(String oldName, String newName) async {
+    final prefs = await SharedPreferences.getInstance();
+    final renames = await loadCategoryRenames(prefs: prefs);
+    final removedDefaults = (await loadRemovedDefaultCategories(prefs: prefs)).toSet();
+
+    // Re-point any existing entry whose target was oldName to newName
+    final updated = <String, String>{};
+    renames.forEach((k, v) {
+      final target = (v == oldName) ? newName : v;
+      if (k != newName && k != target) {
+        updated[k] = target;
+      }
+    });
+    if (oldName != newName) {
+      updated[oldName] = newName;
+    }
+    updated.remove(newName);
+
+    if (CategoryConstants.defaultCategories.contains(oldName)) {
+      removedDefaults.add(oldName);
+    }
+    removedDefaults.remove(newName);
+
+    await saveCategoryRenames(updated, prefs: prefs);
+    await saveRemovedDefaultCategories(removedDefaults.toList(), prefs: prefs);
+    await _moveOrDeleteCategoryIcon(oldName, newName, prefs: prefs);
+  }
+
+  /// Tracks a category deletion to [fallback] without overwriting [fallback]'s icon.
+  static Future<void> deleteCategory(String catName, String fallback) async {
+    final prefs = await SharedPreferences.getInstance();
+    final renames = await loadCategoryRenames(prefs: prefs);
+    final removedDefaults = (await loadRemovedDefaultCategories(prefs: prefs)).toSet();
+
+    final updated = <String, String>{};
+    renames.forEach((k, v) {
+      final target = (v == catName) ? fallback : v;
+      if (k != fallback && k != target) {
+        updated[k] = target;
+      }
+    });
+    if (catName != fallback) {
+      updated[catName] = fallback;
+    }
+    updated.remove(fallback);
+
+    if (CategoryConstants.defaultCategories.contains(catName)) {
+      removedDefaults.add(catName);
+    }
+    removedDefaults.remove(fallback);
+
+    await saveCategoryRenames(updated, prefs: prefs);
+    await saveRemovedDefaultCategories(removedDefaults.toList(), prefs: prefs);
+    await _moveOrDeleteCategoryIcon(catName, null, prefs: prefs);
+  }
+
+  /// Removes a re-created category name from [categoryRenames] and [removedDefaultCategories].
+  static Future<void> recreateCategory(String name) async {
+    final prefs = await SharedPreferences.getInstance();
+    final renames = await loadCategoryRenames(prefs: prefs);
+    final removedDefaults = await loadRemovedDefaultCategories(prefs: prefs);
+
+    final hadRename = renames.remove(name) != null;
+    final hadRemoved = removedDefaults.remove(name);
+    if (hadRename) {
+      await saveCategoryRenames(renames, prefs: prefs);
+    }
+    if (hadRemoved) {
+      await saveRemovedDefaultCategories(removedDefaults, prefs: prefs);
+    }
+  }
+
+  /// Clears removed defaults tracking and default-category rename entries on reset.
+  static Future<void> resetCategoryTracking() async {
+    final prefs = await SharedPreferences.getInstance();
+    final renames = await loadCategoryRenames(prefs: prefs);
+    renames.removeWhere((k, _) => CategoryConstants.defaultCategories.contains(k));
+    await saveCategoryRenames(renames, prefs: prefs);
+    await saveRemovedDefaultCategories(const [], prefs: prefs);
+  }
 
   static Future<List<String>> loadCategories() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       await loadCategoryIcons(prefs);
-      final String? jsonString = prefs.getString(_categoriesKey);
+      final renames = resolveRenameChains(await loadCategoryRenames(prefs: prefs));
+      final removedDefaults = await loadRemovedDefaultCategories(prefs: prefs);
+      final skipDefaults = <String>{...renames.keys, ...removedDefaults};
 
       List<String> savedList = [];
-      if (jsonString != null && jsonString.isNotEmpty) {
-        final List<dynamic> decoded = jsonDecode(jsonString);
-        if (decoded.isNotEmpty) {
-          savedList = decoded.map((e) => e.toString()).toList();
+      try {
+        final String? jsonString = prefs.getString(_categoriesKey);
+        if (jsonString != null && jsonString.isNotEmpty) {
+          final List<dynamic> decoded = jsonDecode(jsonString);
+          if (decoded.isNotEmpty) {
+            savedList = decoded.map((e) => e.toString()).toList();
+          }
+        }
+      } catch (_) {}
+
+      final mergedSet = <String>{};
+      final seenLower = <String>{};
+      void addCat(String c) {
+        final mapped = renames[c] ?? c;
+        if (mapped.trim().isEmpty) return;
+        if (seenLower.add(mapped.toLowerCase())) {
+          mergedSet.add(mapped);
         }
       }
 
-      final mergedSet = <String>{};
-      mergedSet.addAll(CategoryConstants.defaultCategories);
-      mergedSet.addAll(savedList);
+      for (final def in CategoryConstants.defaultCategories) {
+        if (!skipDefaults.contains(def)) {
+          addCat(def);
+        }
+      }
+      for (final s in savedList) {
+        addCat(s);
+      }
+      if (mergedSet.isEmpty) {
+        mergedSet.addAll(CategoryConstants.defaultCategories);
+      }
 
       final mergedList = mergedSet.toList()
         ..sort((a, b) {

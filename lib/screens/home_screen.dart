@@ -18,6 +18,7 @@ import 'github_sync_screen.dart';
 import 'manage_categories_screen.dart';
 import 'manage_templates_screen.dart';
 import 'user_guide_screen.dart';
+import '../services/backup_service.dart';
 import '../services/github_sync_service.dart';
 import '../utils/formatters.dart';
 
@@ -167,6 +168,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _loadData() async {
     try {
       await CurrencyManager.loadCurrencySymbol();
+      await BackupService().normalizeStoredCategoriesIfNeeded();
       final loadedCategories = await CategoryManager.loadCategories();
       final loadedGroups = await _repository.getGroups();
       final activeGroup = loadedGroups.firstWhere(
@@ -2058,7 +2060,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       MaterialPageRoute(
         builder: (context) => ManageCategoriesScreen(
           currentCategories: _categories,
-          onCategoriesUpdated: (updatedCategories, oldName, newName) {
+          onCategoriesUpdated: (updatedCategories, oldName, newName) async {
             setState(() {
               _categories = updatedCategories;
 
@@ -2077,10 +2079,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               }
             });
             if (oldName != null && newName != null) {
-              _saveItems();
-            } else {
-              _triggerAutoSyncPush();
+              final allItems = await _repository.getItems();
+              final updatedAllItems = allItems
+                  .map((item) => item.category == oldName ? item.copyWith(category: newName) : item)
+                  .toList();
+              await _repository.saveItems(updatedAllItems);
             }
+            await _triggerAutoSyncPush();
           },
         ),
       ),

@@ -538,5 +538,95 @@ void main() {
       expect(find.text('1'), findsWidgets);
       expect(find.text('Items Bought'), findsOneWidget);
     });
+
+    testWidgets('INT-09: renaming or deleting a category rewrites items across all groups including templates and persists tracking', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final repo = PurchaseRepository();
+      await repo.saveGroups([
+        PurchaseGroup(id: 'g1', name: 'Active Trip', isTemplate: false),
+        PurchaseGroup(id: 'g2', name: 'Other Trip', isTemplate: false),
+        PurchaseGroup(id: 'tpl1', name: 'Master Template', isTemplate: true),
+      ]);
+      await repo.saveItems([
+        PurchaseItem(id: 'i1', groupId: 'g1', name: 'Stove', plannedPrice: 100, category: 'Camping'),
+        PurchaseItem(id: 'i2', groupId: 'g2', name: 'Lantern', plannedPrice: 200, category: 'Camping'),
+        PurchaseItem(id: 'i3', groupId: 'tpl1', name: 'Template Tent', plannedPrice: 500, category: 'Camping'),
+      ]);
+      await CategoryManager.saveCategories(['Camping', 'Other']);
+
+      final putPayloads = <Map<String, dynamic>>[];
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(
+            _encodeGitHubFileResponse({
+              'groups': [
+                {'id': 'g1', 'name': 'Active Trip', 'isTemplate': false},
+                {'id': 'g2', 'name': 'Other Trip', 'isTemplate': false},
+                {'id': 'tpl1', 'name': 'Master Template', 'isTemplate': true},
+              ],
+              'subGroups': [],
+              'items': [
+                {'id': 'i1', 'groupId': 'g1', 'name': 'Stove', 'plannedPrice': 100, 'category': 'Camping'},
+                {'id': 'i2', 'groupId': 'g2', 'name': 'Lantern', 'plannedPrice': 200, 'category': 'Camping'},
+                {'id': 'i3', 'groupId': 'tpl1', 'name': 'Template Tent', 'plannedPrice': 500, 'category': 'Camping'},
+              ],
+              'categories': ['Camping', 'Other'],
+            }),
+            200,
+          );
+        }
+        putPayloads.add(_decodeUploadedBody(request));
+        return http.Response(jsonEncode({'content': {'sha': 'sha_renamed'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true),
+      );
+
+      await tester.pumpWidget(MaterialApp(home: HomeScreen(syncService: syncService)));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(PopupMenuButton<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Manage Categories'));
+      await tester.pumpAndSettle();
+
+      final campingTile = find.widgetWithText(ListTile, 'Camping');
+      await tester.dragUntilVisible(campingTile, find.byType(ListView), const Offset(0, -200));
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(of: campingTile, matching: find.byTooltip('Edit Name')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField), 'Backcountry');
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      await _flushAsync(tester);
+
+      final allItemsAfterRename = await repo.getItems();
+      expect(allItemsAfterRename.every((i) => i.category == 'Backcountry'), isTrue);
+      expect(putPayloads.length, equals(1));
+      expect(putPayloads.single['categoryRenames'], equals({'Camping': 'Backcountry'}));
+      expect(putPayloads.single['removedDefaultCategories'], equals(['Camping']));
+
+      // Now delete Backcountry -> items across all groups move to 'Other'
+      final backcountryTile = find.widgetWithText(ListTile, 'Backcountry');
+      await tester.dragUntilVisible(backcountryTile, find.byType(ListView), const Offset(0, -200));
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(of: backcountryTile, matching: find.byTooltip('Delete Category')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await _flushAsync(tester);
+
+      final allItemsAfterDelete = await repo.getItems();
+      expect(allItemsAfterDelete.every((i) => i.category == 'Other'), isTrue);
+      expect(putPayloads.length, equals(2));
+      expect(putPayloads.last['categoryRenames'], equals({'Camping': 'Other', 'Backcountry': 'Other'}));
+    });
   });
 }
