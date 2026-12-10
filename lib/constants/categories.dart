@@ -209,15 +209,17 @@ class CategoryManager {
     for (final startKey in cleaned.keys) {
       String cur = startKey;
       final visited = <String>{cur};
+      bool hitCycle = false;
       while (cleaned.containsKey(cur)) {
         final next = cleaned[cur]!;
         if (next.isEmpty || next == cur || visited.contains(next)) {
+          hitCycle = true;
           break;
         }
         visited.add(next);
         cur = next;
       }
-      if (cur != startKey) {
+      if (!hitCycle && cur != startKey) {
         resolved[startKey] = cur;
       }
     }

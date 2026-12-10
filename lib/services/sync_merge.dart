@@ -124,7 +124,10 @@ class SyncMerge {
     return out;
   }
 
-  static Map<String, dynamic> _canonicalizeItem(Map<String, dynamic> item) {
+  static Map<String, dynamic> _canonicalizeItem(
+    Map<String, dynamic> item, {
+    String Function(String)? categoryMapper,
+  }) {
     final dates = item['purchaseDates'] is List
         ? List<dynamic>.from(item['purchaseDates'] as List)
         : <dynamic>[];
@@ -141,6 +144,8 @@ class SyncMerge {
         item['plannedPrice'] is num ? (item['plannedPrice'] as num).toDouble() : 0.0;
     final double? actualPrice =
         item['actualPrice'] is num ? (item['actualPrice'] as num).toDouble() : null;
+    final rawCat = (item['category'] ?? 'Other').toString();
+    final mappedCat = categoryMapper != null ? categoryMapper(rawCat) : rawCat;
 
     final out = <String, dynamic>{
       'id': (item['id'] ?? '').toString(),
@@ -151,7 +156,7 @@ class SyncMerge {
       'plannedPrice': plannedPrice,
       'actualPrice': actualPrice,
       'unitActualPrices': unitPrices,
-      'category': (item['category'] ?? 'Other').toString(),
+      'category': mappedCat,
       'purchaseDates': dates,
       'isCompleted': isCompleted,
       'notes': item['notes'],
@@ -511,35 +516,44 @@ class SyncMerge {
     return list;
   }
 
-  /// Pure normalization function resolving `categoryRenames` chains (with cycle guard)
-  /// and rewriting items, categories, and customCategoryIcons consistently.
-  static Map<String, dynamic> normalizeCategories(Map<String, dynamic> data) {
-    final cleanedRaw = _normalizeCategoryRenamesMap(data);
-    final resolvedRenames = <String, String>{};
+  static Map<String, String> _resolveCategoryRenames(Map<String, String> cleanedRaw) {
+    final resolved = <String, String>{};
     for (final startKey in cleanedRaw.keys) {
       String cur = startKey;
       final visited = <String>{cur};
+      bool hitCycle = false;
       while (cleanedRaw.containsKey(cur)) {
         final next = cleanedRaw[cur]!;
         if (next.isEmpty || next == cur || visited.contains(next)) {
+          hitCycle = true;
           break;
         }
         visited.add(next);
         cur = next;
       }
-      if (cur != startKey) {
-        resolvedRenames[startKey] = cur;
+      if (!hitCycle && cur != startKey) {
+        resolved[startKey] = cur;
       }
     }
+    return resolved;
+  }
 
-    final removedDefaults = _normalizeRemovedDefaultsList(data);
-    if (resolvedRenames.isEmpty && removedDefaults.isEmpty) {
+  /// Pure normalization function resolving `categoryRenames` chains (with cycle guard)
+  /// and rewriting items, categories, and customCategoryIcons consistently.
+  static Map<String, dynamic> normalizeCategories(Map<String, dynamic> data) {
+    final hasRenamesProp = data.containsKey('categoryRenames');
+    final hasRemovedProp = data.containsKey('removedDefaultCategories');
+    if (!hasRenamesProp && !hasRemovedProp) {
       return data;
     }
 
+    final cleanedRaw = _normalizeCategoryRenamesMap(data);
+    final resolvedRenames = _resolveCategoryRenames(cleanedRaw);
+    final removedDefaults = _normalizeRemovedDefaultsList(data);
+
     final out = Map<String, dynamic>.from(data);
 
-    if (data['items'] is List) {
+    if (resolvedRenames.isNotEmpty && data['items'] is List) {
       final rawItems = data['items'] as List;
       out['items'] = rawItems.map((entry) {
         if (entry is! Map) return entry;
@@ -553,7 +567,7 @@ class SyncMerge {
       }).toList();
     }
 
-    if (data['categories'] is List) {
+    if (resolvedRenames.isNotEmpty && data['categories'] is List) {
       final rawCats = data['categories'] as List;
       final nextCats = <String>[];
       final seenLower = <String>{};
@@ -760,6 +774,12 @@ class SyncMerge {
     required Map<String, dynamic> local,
     required Map<String, dynamic> remote,
   }) {
+    final categoryRenames = _mergeCategoryRenames(base, local, remote);
+    final resolvedRenames = _resolveCategoryRenames(categoryRenames);
+    String mapCategory(String cat) => resolvedRenames[cat] ?? cat;
+    Map<String, dynamic> canonicalizeMergedItem(Map<String, dynamic> item) =>
+        _canonicalizeItem(item, categoryMapper: mapCategory);
+
     final groupsRes = _mergeEntityList(
       base?['groups'],
       local['groups'],
@@ -776,7 +796,7 @@ class SyncMerge {
       base?['items'],
       local['items'],
       remote['items'],
-      _canonicalizeItem,
+      canonicalizeMergedItem,
     );
 
     final fallbackCreatedAt = (local['exportedAt'] ??
@@ -795,7 +815,6 @@ class SyncMerge {
     final categories = _mergeCategories(base, local, remote, itemsRes.sources);
     final currencySymbol = _mergeCurrency(base, local, remote);
     final customCategoryIcons = _mergeCustomCategoryIcons(base, local, remote);
-    final categoryRenames = _mergeCategoryRenames(base, local, remote);
     final removedDefaultCategories = _mergeRemovedDefaultCategories(base, local, remote);
     final unknownFields = _mergeUnknownRootFields(base, local, remote);
 
