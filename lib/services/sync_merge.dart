@@ -88,7 +88,10 @@ class SyncMerge {
     return deepEquals(copyA, copyB);
   }
 
-  static Map<String, dynamic> _canonicalizeGroup(Map<String, dynamic> g) {
+  static Map<String, dynamic> _canonicalizeGroup(
+    Map<String, dynamic> g, [
+    String _ = 'local',
+  ]) {
     final out = <String, dynamic>{
       'id': (g['id'] ?? '').toString(),
       'name': (g['name'] ?? '').toString(),
@@ -107,7 +110,10 @@ class SyncMerge {
     return out;
   }
 
-  static Map<String, dynamic> _canonicalizeSubGroup(Map<String, dynamic> sg) {
+  static Map<String, dynamic> _canonicalizeSubGroup(
+    Map<String, dynamic> sg, [
+    String _ = 'local',
+  ]) {
     final out = <String, dynamic>{
       'id': (sg['id'] ?? '').toString(),
       'groupId': (sg['groupId'] ?? '').toString(),
@@ -190,7 +196,7 @@ class SyncMerge {
     dynamic baseList,
     dynamic localList,
     dynamic remoteList,
-    Map<String, dynamic> Function(Map<String, dynamic>) canonicalize,
+    Map<String, dynamic> Function(Map<String, dynamic>, String) canonicalize,
   ) {
     final baseById = _toIdMap(baseList);
     final localById = _toIdMap(localList);
@@ -202,9 +208,10 @@ class SyncMerge {
       final r = remoteById[id];
 
       if (b != null) {
+        final bCanon = canonicalize(b, 'base');
         if (l != null && r != null) {
-          final localChanged = !deepEquals(canonicalize(b), canonicalize(l));
-          final remoteChanged = !deepEquals(canonicalize(b), canonicalize(r));
+          final localChanged = !deepEquals(bCanon, canonicalize(l, 'local'));
+          final remoteChanged = !deepEquals(bCanon, canonicalize(r, 'remote'));
           if (!localChanged && remoteChanged) {
             return (
               entity: Map<String, dynamic>.from(_cloneJson(r) as Map),
@@ -217,7 +224,7 @@ class SyncMerge {
           );
         }
         if (l != null && r == null) {
-          final localChanged = !deepEquals(canonicalize(b), canonicalize(l));
+          final localChanged = !deepEquals(bCanon, canonicalize(l, 'local'));
           return localChanged
               ? (
                   entity: Map<String, dynamic>.from(_cloneJson(l) as Map),
@@ -226,7 +233,7 @@ class SyncMerge {
               : null;
         }
         if (l == null && r != null) {
-          final remoteChanged = !deepEquals(canonicalize(b), canonicalize(r));
+          final remoteChanged = !deepEquals(bCanon, canonicalize(r, 'remote'));
           return remoteChanged
               ? (
                   entity: Map<String, dynamic>.from(_cloneJson(r) as Map),
@@ -768,17 +775,62 @@ class SyncMerge {
     );
   }
 
+  static Map<String, String> _collectSupersededRemoteTargets(
+    Map<String, dynamic>? base,
+    Map<String, dynamic> local,
+    Map<String, dynamic> remote,
+    Map<String, String> mergedRenames,
+    Map<String, String> resolvedMerged,
+  ) {
+    final localRenames = _normalizeCategoryRenamesMap(local);
+    final remoteRenames = _normalizeCategoryRenamesMap(remote);
+    final resolvedLocal = _resolveCategoryRenames(localRenames);
+    final resolvedRemote = _resolveCategoryRenames(remoteRenames);
+
+    final baseCatsLower = _toCatList(base).map((c) => c.trim().toLowerCase()).toSet();
+    final localCatsLower = _toCatList(local).map((c) => c.trim().toLowerCase()).toSet();
+
+    final aliases = <String, String>{};
+    resolvedLocal.forEach((k, lVal) {
+      final rVal = resolvedRemote[k] ?? remoteRenames[k];
+      final winTarget = resolvedMerged[k] ?? mergedRenames[k];
+      if (winTarget == null || rVal == null || rVal == winTarget) return;
+      if (lVal == winTarget &&
+          !baseCatsLower.contains(rVal.toLowerCase()) &&
+          !localCatsLower.contains(rVal.toLowerCase()) &&
+          !mergedRenames.containsKey(rVal) &&
+          !resolvedMerged.containsKey(rVal)) {
+        aliases[rVal] = winTarget;
+      }
+    });
+    return aliases;
+  }
+
   /// Pure three-way merge for Purchase Tracker JSON snapshots.
   static Map<String, dynamic> threeWayMerge({
     Map<String, dynamic>? base,
     required Map<String, dynamic> local,
     required Map<String, dynamic> remote,
   }) {
-    final categoryRenames = _mergeCategoryRenames(base, local, remote);
-    final resolvedRenames = _resolveCategoryRenames(categoryRenames);
-    String mapCategory(String cat) => resolvedRenames[cat] ?? cat;
-    Map<String, dynamic> canonicalizeMergedItem(Map<String, dynamic> item) =>
-        _canonicalizeItem(item, categoryMapper: mapCategory);
+    final baseCategoryRenames = _mergeCategoryRenames(base, local, remote);
+    final resolvedBaseRenames = _resolveCategoryRenames(baseCategoryRenames);
+    final supersededAliases = _collectSupersededRemoteTargets(
+      base,
+      local,
+      remote,
+      baseCategoryRenames,
+      resolvedBaseRenames,
+    );
+    final categoryRenames = <String, String>{...baseCategoryRenames, ...supersededAliases};
+    final resolvedRemoteRenames = _resolveCategoryRenames(categoryRenames);
+
+    String mapLocalOrBaseCategory(String cat) => resolvedBaseRenames[cat] ?? cat;
+    String mapRemoteCategory(String cat) => resolvedRemoteRenames[cat] ?? cat;
+    Map<String, dynamic> canonicalizeMergedItem(Map<String, dynamic> item, String side) =>
+        _canonicalizeItem(
+          item,
+          categoryMapper: side == 'remote' ? mapRemoteCategory : mapLocalOrBaseCategory,
+        );
 
     final groupsRes = _mergeEntityList(
       base?['groups'],

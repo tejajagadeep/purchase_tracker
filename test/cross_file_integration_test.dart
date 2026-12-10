@@ -628,5 +628,64 @@ void main() {
       expect(putPayloads.length, equals(2));
       expect(putPayloads.last['categoryRenames'], equals({'Camping': 'Other', 'Backcountry': 'Other'}));
     });
+
+    testWidgets('INT-10: ManageCategoriesScreen refreshes latest remote categories when opened from HomeScreen', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'Trip')]);
+      await repo.saveItems([
+        PurchaseItem(id: 'i1', groupId: 'g1', name: 'GoPro', plannedPrice: 500, category: 'Camera / Electronics'),
+      ]);
+
+      int getCount = 0;
+      final client = MockClient((request) async {
+        getCount++;
+        if (getCount == 1) {
+          return http.Response(
+            _encodeGitHubFileResponse({
+              'groups': [{'id': 'g1', 'name': 'Trip', 'isTemplate': false}],
+              'subGroups': [],
+              'items': [{'id': 'i1', 'groupId': 'g1', 'name': 'GoPro', 'plannedPrice': 500, 'category': 'Camera / Electronics'}],
+              'categories': ['Camera / Electronics', 'Other'],
+            }, sha: 'sha_1'),
+            200,
+          );
+        }
+        return http.Response(
+          _encodeGitHubFileResponse({
+            'groups': [{'id': 'g1', 'name': 'Trip', 'isTemplate': false}],
+            'subGroups': [],
+            'items': [{'id': 'i1', 'groupId': 'g1', 'name': 'GoPro', 'plannedPrice': 500, 'category': 'Electronics'}],
+            'categories': ['Electronics', 'Other'],
+            'categoryRenames': {'Camera / Electronics': 'Electronics'},
+            'removedDefaultCategories': ['Camera / Electronics'],
+          }, sha: 'sha_2'),
+          200,
+        );
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true),
+      );
+
+      await tester.pumpWidget(MaterialApp(home: HomeScreen(syncService: syncService)));
+      await tester.pumpAndSettle();
+
+      // Now open Manage Categories -> triggers refresh & pulls Electronics from sha_2
+      await tester.tap(find.byType(PopupMenuButton<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Manage Categories'));
+      await tester.pumpAndSettle();
+      await _flushAsync(tester);
+
+      expect(find.widgetWithText(ListTile, 'Electronics'), findsOneWidget);
+      expect(find.widgetWithText(ListTile, 'Camera / Electronics'), findsNothing);
+    });
   });
 }

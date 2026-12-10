@@ -504,6 +504,86 @@ void main() {
       expect(itemConflict['plannedPrice'], equals(180.0));
     });
 
+    test('SM-16: converges conflicting same-key category renames cleanly to local winner without leaving remote duplicate or reverting items', () {
+      final base = _makeSnapshot(
+        groups: [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false},
+        ],
+        categories: ['Camera / Electronics', 'Other'],
+        items: [
+          {'id': 'X', 'groupId': 'g1', 'name': 'GoPro', 'plannedPrice': 500.0, 'category': 'Camera / Electronics'},
+        ],
+      );
+
+      final localMobile = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Camera', 'Other'],
+        items: [
+          {'id': 'X', 'groupId': 'g1', 'name': 'GoPro', 'plannedPrice': 500.0, 'category': 'Camera'},
+        ],
+        extra: {
+          'categoryRenames': {'Camera / Electronics': 'Camera'},
+          'removedDefaultCategories': ['Camera / Electronics'],
+        },
+      );
+
+      final remoteWeb = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Electronics', 'Other'],
+        items: [
+          {'id': 'X', 'groupId': 'g1', 'name': 'GoPro', 'plannedPrice': 650.0, 'category': 'Electronics'},
+        ],
+        extra: {
+          'categoryRenames': {'Camera / Electronics': 'Electronics'},
+          'removedDefaultCategories': ['Camera / Electronics'],
+        },
+      );
+
+      final merged = SyncMerge.threeWayMerge(base: base, local: localMobile, remote: remoteWeb);
+      final itemX = (merged['items'] as List).firstWhere((i) => i['id'] == 'X') as Map<String, dynamic>;
+      expect(itemX['category'], equals('Camera'));
+      expect(itemX['plannedPrice'], equals(650.0));
+      expect(merged['categories'], contains('Camera'));
+      expect(merged['categories'], isNot(contains('Electronics')));
+      expect(merged['categories'], isNot(contains('Camera / Electronics')));
+      expect(merged['categoryRenames'], equals({
+        'Camera / Electronics': 'Camera',
+        'Electronics': 'Camera',
+      }));
+
+      // Pre-existing category in base is preserved
+      final baseWithElectronics = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Camera / Electronics', 'Electronics', 'Other'],
+        items: [
+          {'id': 'X', 'groupId': 'g1', 'name': 'GoPro', 'plannedPrice': 500.0, 'category': 'Camera / Electronics'},
+          {'id': 'Y', 'groupId': 'g1', 'name': 'Charger', 'plannedPrice': 50.0, 'category': 'Electronics'},
+        ],
+      );
+      final localWithElectronics = <String, dynamic>{
+        ...localMobile,
+        'categories': ['Camera', 'Electronics', 'Other'],
+        'items': [
+          ...(localMobile['items'] as List),
+          {'id': 'Y', 'groupId': 'g1', 'name': 'Charger', 'plannedPrice': 50.0, 'category': 'Electronics'},
+        ],
+      };
+      final mergedExisting = SyncMerge.threeWayMerge(
+        base: baseWithElectronics,
+        local: localWithElectronics,
+        remote: {
+          ...remoteWeb,
+          'items': [
+            ...(remoteWeb['items'] as List),
+            {'id': 'Y', 'groupId': 'g1', 'name': 'Charger', 'plannedPrice': 50.0, 'category': 'Electronics'},
+          ],
+        },
+      );
+      expect(mergedExisting['categories'], contains('Electronics'));
+      final itemY = (mergedExisting['items'] as List).firstWhere((i) => i['id'] == 'Y') as Map<String, dynamic>;
+      expect(itemY['category'], equals('Electronics'));
+    });
+
     test('SM-13: moves late-arriving items from deleted category to fallback during three-way merge', () {
       final base = _makeSnapshot(
         groups: [

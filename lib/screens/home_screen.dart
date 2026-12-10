@@ -76,6 +76,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late final GitHubSyncService _syncService =
       widget.syncService ?? GitHubSyncService();
   bool _isCheckingAutoSync = false;
+  Future<void>? _activeAutoSyncFuture;
   bool _hasUnsyncedChanges = false;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
 
@@ -127,19 +128,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _checkAutoSync() async {
-    if (_isCheckingAutoSync) return;
-    _isCheckingAutoSync = true;
-    try {
-      final updated = await _syncService.fetchLatestIfAutoSync();
-      if (updated && mounted) {
-        await _loadData();
-      }
-    } catch (_) {
-    } finally {
-      _isCheckingAutoSync = false;
-      await _refreshUnsyncedIndicator();
+  Future<void> _checkAutoSync() {
+    if (_activeAutoSyncFuture != null) {
+      return _activeAutoSyncFuture!;
     }
+    _isCheckingAutoSync = true;
+    final future = () async {
+      try {
+        final updated = await _syncService.fetchLatestIfAutoSync();
+        if (updated && mounted) {
+          await _loadData();
+        }
+      } catch (_) {
+      } finally {
+        _isCheckingAutoSync = false;
+        _activeAutoSyncFuture = null;
+        await _refreshUnsyncedIndicator();
+      }
+    }();
+    _activeAutoSyncFuture = future;
+    return future;
   }
 
   Future<void> _triggerAutoSyncPush() async {
@@ -2060,6 +2068,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       MaterialPageRoute(
         builder: (context) => ManageCategoriesScreen(
           currentCategories: _categories,
+          onRefreshCategories: () async {
+            await _checkAutoSync();
+            return List<String>.from(_categories);
+          },
           onCategoriesUpdated: (updatedCategories, oldName, newName) async {
             setState(() {
               _categories = updatedCategories;

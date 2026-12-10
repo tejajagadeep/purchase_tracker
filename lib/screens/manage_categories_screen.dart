@@ -5,11 +5,13 @@ class ManageCategoriesScreen extends StatefulWidget {
   final List<String> currentCategories;
   final Function(List<String> updatedCategories, String? oldCategoryName, String? newCategoryName)
       onCategoriesUpdated;
+  final Future<List<String>> Function()? onRefreshCategories;
 
   const ManageCategoriesScreen({
     super.key,
     required this.currentCategories,
     required this.onCategoriesUpdated,
+    this.onRefreshCategories,
   });
 
   @override
@@ -18,14 +20,24 @@ class ManageCategoriesScreen extends StatefulWidget {
 
 class _ManageCategoriesScreenState extends State<ManageCategoriesScreen> {
   late List<String> _categories;
+  bool _hasUserEdited = false;
 
   @override
   void initState() {
     super.initState();
     _categories = List<String>.from(widget.currentCategories);
+    if (widget.onRefreshCategories != null) {
+      widget.onRefreshCategories!().then((latest) {
+        if (!mounted || _hasUserEdited) return;
+        setState(() {
+          _categories = List<String>.from(latest);
+        });
+      }).catchError((_) {});
+    }
   }
 
   Future<void> _saveAndNotify({String? oldName, String? newName}) async {
+    _hasUserEdited = true;
     await CategoryManager.saveCategories(_categories);
     final res = widget.onCategoriesUpdated(_categories, oldName, newName);
     if (res is Future) {
