@@ -10,6 +10,8 @@ class SyncMerge {
     'subGroups',
     'categories',
     'customCategoryIcons',
+    'categoryRenames',
+    'removedDefaultCategories',
     'currencySymbol',
     'items',
   };
@@ -122,7 +124,10 @@ class SyncMerge {
     return out;
   }
 
-  static Map<String, dynamic> _canonicalizeItem(Map<String, dynamic> item) {
+  static Map<String, dynamic> _canonicalizeItem(
+    Map<String, dynamic> item, {
+    String Function(String)? categoryMapper,
+  }) {
     final dates = item['purchaseDates'] is List
         ? List<dynamic>.from(item['purchaseDates'] as List)
         : <dynamic>[];
@@ -139,6 +144,8 @@ class SyncMerge {
         item['plannedPrice'] is num ? (item['plannedPrice'] as num).toDouble() : 0.0;
     final double? actualPrice =
         item['actualPrice'] is num ? (item['actualPrice'] as num).toDouble() : null;
+    final rawCat = (item['category'] ?? 'Other').toString();
+    final mappedCat = categoryMapper != null ? categoryMapper(rawCat) : rawCat;
 
     final out = <String, dynamic>{
       'id': (item['id'] ?? '').toString(),
@@ -149,7 +156,7 @@ class SyncMerge {
       'plannedPrice': plannedPrice,
       'actualPrice': actualPrice,
       'unitActualPrices': unitPrices,
-      'category': (item['category'] ?? 'Other').toString(),
+      'category': mappedCat,
       'purchaseDates': dates,
       'isCompleted': isCompleted,
       'notes': item['notes'],
@@ -404,6 +411,225 @@ class SyncMerge {
     return Map<String, dynamic>.from(_cloneJson(localIcons) as Map);
   }
 
+  static Map<String, String> _normalizeCategoryRenamesMap(Map<String, dynamic>? obj) {
+    final val = obj?['categoryRenames'];
+    if (val is! Map) return <String, String>{};
+    final out = <String, String>{};
+    val.forEach((k, v) {
+      final key = (k ?? '').toString().trim();
+      final target = v is String ? v.trim() : '';
+      if (key.isNotEmpty && target.isNotEmpty && key != target) {
+        out[key] = target;
+      }
+    });
+    return out;
+  }
+
+  static List<String> _normalizeRemovedDefaultsList(Map<String, dynamic>? obj) {
+    final raw = obj?['removedDefaultCategories'];
+    if (raw is! List) return <String>[];
+    final seen = <String>{};
+    final out = <String>[];
+    for (final entry in raw) {
+      final str = (entry ?? '').toString().trim();
+      if (str.isNotEmpty && seen.add(str)) {
+        out.add(str);
+      }
+    }
+    out.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return out;
+  }
+
+  static Map<String, String> _mergeCategoryRenames(
+    Map<String, dynamic>? base,
+    Map<String, dynamic> local,
+    Map<String, dynamic> remote,
+  ) {
+    final localRenames = _normalizeCategoryRenamesMap(local);
+    final remoteRenames = _normalizeCategoryRenamesMap(remote);
+
+    if (base == null) {
+      return <String, String>{...remoteRenames, ...localRenames};
+    }
+
+    final baseRenames = _normalizeCategoryRenamesMap(base);
+    final allKeys = <String>{
+      ...baseRenames.keys,
+      ...localRenames.keys,
+      ...remoteRenames.keys,
+    };
+
+    final result = <String, String>{};
+    for (final k in allKeys) {
+      final hasBase = baseRenames.containsKey(k);
+      final hasLocal = localRenames.containsKey(k);
+      final hasRemote = remoteRenames.containsKey(k);
+
+      final bVal = baseRenames[k];
+      final lVal = localRenames[k];
+      final rVal = remoteRenames[k];
+
+      final localChanged = hasBase != hasLocal || (hasBase && lVal != bVal);
+      final remoteChanged = hasBase != hasRemote || (hasBase && rVal != bVal);
+
+      if (localChanged) {
+        if (hasLocal && lVal != null) result[k] = lVal;
+      } else if (remoteChanged) {
+        if (hasRemote && rVal != null) result[k] = rVal;
+      } else if (hasLocal && lVal != null) {
+        result[k] = lVal;
+      }
+    }
+
+    return result;
+  }
+
+  static List<String> _mergeRemovedDefaultCategories(
+    Map<String, dynamic>? base,
+    Map<String, dynamic> local,
+    Map<String, dynamic> remote,
+  ) {
+    final localRemoved = _normalizeRemovedDefaultsList(local);
+    final remoteRemoved = _normalizeRemovedDefaultsList(remote);
+
+    if (base == null) {
+      final union = <String>{...localRemoved, ...remoteRemoved}.toList()
+        ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+      return union;
+    }
+
+    final baseSet = _normalizeRemovedDefaultsList(base).toSet();
+    final localSet = localRemoved.toSet();
+    final remoteSet = remoteRemoved.toSet();
+
+    final deletedByLocal = baseSet.where((c) => !localSet.contains(c)).toSet();
+    final deletedByRemote = baseSet.where((c) => !remoteSet.contains(c)).toSet();
+
+    final union = <String>{};
+    for (final c in localRemoved) {
+      if (!deletedByRemote.contains(c)) union.add(c);
+    }
+    for (final c in remoteRemoved) {
+      if (!deletedByLocal.contains(c)) union.add(c);
+    }
+    final list = union.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return list;
+  }
+
+  static Map<String, String> _resolveCategoryRenames(Map<String, String> cleanedRaw) {
+    final resolved = <String, String>{};
+    for (final startKey in cleanedRaw.keys) {
+      String cur = startKey;
+      final visited = <String>{cur};
+      bool hitCycle = false;
+      while (cleanedRaw.containsKey(cur)) {
+        final next = cleanedRaw[cur]!;
+        if (next.isEmpty || next == cur || visited.contains(next)) {
+          hitCycle = true;
+          break;
+        }
+        visited.add(next);
+        cur = next;
+      }
+      if (!hitCycle && cur != startKey) {
+        resolved[startKey] = cur;
+      }
+    }
+    return resolved;
+  }
+
+  /// Pure normalization function resolving `categoryRenames` chains (with cycle guard)
+  /// and rewriting items, categories, and customCategoryIcons consistently.
+  static Map<String, dynamic> normalizeCategories(Map<String, dynamic> data) {
+    final hasRenamesProp = data.containsKey('categoryRenames');
+    final hasRemovedProp = data.containsKey('removedDefaultCategories');
+    if (!hasRenamesProp && !hasRemovedProp) {
+      return data;
+    }
+
+    final cleanedRaw = _normalizeCategoryRenamesMap(data);
+    final resolvedRenames = _resolveCategoryRenames(cleanedRaw);
+    final removedDefaults = _normalizeRemovedDefaultsList(data);
+
+    final out = Map<String, dynamic>.from(data);
+
+    if (resolvedRenames.isNotEmpty && data['items'] is List) {
+      final rawItems = data['items'] as List;
+      out['items'] = rawItems.map((entry) {
+        if (entry is! Map) return entry;
+        final item = Map<String, dynamic>.from(entry);
+        final cat = (item['category'] ?? 'Other').toString();
+        final mapped = resolvedRenames[cat] ?? cat;
+        if (mapped != cat) {
+          return <String, dynamic>{...item, 'category': mapped};
+        }
+        return item;
+      }).toList();
+    }
+
+    if (resolvedRenames.isNotEmpty && data['categories'] is List) {
+      final rawCats = data['categories'] as List;
+      final nextCats = <String>[];
+      final seenLower = <String>{};
+      void addCat(String c) {
+        final str = c.trim();
+        if (str.isEmpty) return;
+        if (seenLower.add(str.toLowerCase())) {
+          nextCats.add(str);
+        }
+      }
+
+      for (final c in rawCats) {
+        final raw = c.toString().trim();
+        if (raw.isEmpty) continue;
+        final mapped = resolvedRenames[raw] ?? raw;
+        addCat(mapped);
+      }
+
+      if (out['items'] is List && resolvedRenames.isNotEmpty) {
+        for (final entry in (out['items'] as List)) {
+          if (entry is Map && entry['category'] != null) {
+            addCat(entry['category'].toString());
+          }
+        }
+      }
+      out['categories'] = _sortCategories(nextCats);
+    }
+
+    if (data['customCategoryIcons'] is Map && resolvedRenames.isNotEmpty) {
+      final nextIcons = Map<String, dynamic>.from(data['customCategoryIcons'] as Map);
+      for (final entry in resolvedRenames.entries) {
+        final oldName = entry.key;
+        final target = entry.value;
+        if (nextIcons.containsKey(oldName)) {
+          if (!nextIcons.containsKey(target) && target != 'Other') {
+            nextIcons[target] = nextIcons[oldName];
+          }
+          nextIcons.remove(oldName);
+        }
+      }
+      if (nextIcons.isNotEmpty) {
+        out['customCategoryIcons'] = nextIcons;
+      } else {
+        out.remove('customCategoryIcons');
+      }
+    }
+
+    if (resolvedRenames.isNotEmpty) {
+      out['categoryRenames'] = resolvedRenames;
+    } else {
+      out.remove('categoryRenames');
+    }
+
+    if (removedDefaults.isNotEmpty) {
+      out['removedDefaultCategories'] = removedDefaults;
+    } else {
+      out.remove('removedDefaultCategories');
+    }
+
+    return out;
+  }
+
   static Map<String, dynamic> _mergeUnknownRootFields(
     Map<String, dynamic>? base,
     Map<String, dynamic> local,
@@ -548,6 +774,12 @@ class SyncMerge {
     required Map<String, dynamic> local,
     required Map<String, dynamic> remote,
   }) {
+    final categoryRenames = _mergeCategoryRenames(base, local, remote);
+    final resolvedRenames = _resolveCategoryRenames(categoryRenames);
+    String mapCategory(String cat) => resolvedRenames[cat] ?? cat;
+    Map<String, dynamic> canonicalizeMergedItem(Map<String, dynamic> item) =>
+        _canonicalizeItem(item, categoryMapper: mapCategory);
+
     final groupsRes = _mergeEntityList(
       base?['groups'],
       local['groups'],
@@ -564,7 +796,7 @@ class SyncMerge {
       base?['items'],
       local['items'],
       remote['items'],
-      _canonicalizeItem,
+      canonicalizeMergedItem,
     );
 
     final fallbackCreatedAt = (local['exportedAt'] ??
@@ -583,6 +815,7 @@ class SyncMerge {
     final categories = _mergeCategories(base, local, remote, itemsRes.sources);
     final currencySymbol = _mergeCurrency(base, local, remote);
     final customCategoryIcons = _mergeCustomCategoryIcons(base, local, remote);
+    final removedDefaultCategories = _mergeRemovedDefaultCategories(base, local, remote);
     final unknownFields = _mergeUnknownRootFields(base, local, remote);
 
     final out = <String, dynamic>{
@@ -593,6 +826,8 @@ class SyncMerge {
       'subGroups': cleaned.subGroups,
       'categories': categories,
       if (customCategoryIcons.isNotEmpty) 'customCategoryIcons': customCategoryIcons,
+      if (categoryRenames.isNotEmpty) 'categoryRenames': categoryRenames,
+      if (removedDefaultCategories.isNotEmpty) 'removedDefaultCategories': removedDefaultCategories,
       'currencySymbol': currencySymbol,
       'items': cleaned.items,
     };
@@ -601,6 +836,6 @@ class SyncMerge {
       out[entry.key] = entry.value;
     }
 
-    return out;
+    return normalizeCategories(out);
   }
 }

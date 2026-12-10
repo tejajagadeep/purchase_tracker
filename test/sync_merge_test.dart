@@ -339,5 +339,222 @@ void main() {
       final regularOrphan = items.firstWhere((i) => i['id'] == 'i_reg_orphan') as Map<String, dynamic>;
       expect(regularOrphan['groupId'], equals('bike_touring'));
     });
+
+    test('SM-10: rename on device A merges with remote items carrying old name without re-adding old name', () {
+      final base = _makeSnapshot(
+        groups: [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false},
+        ],
+        categories: ['Camping', 'Riding Gear', 'Other'],
+        items: [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Tent', 'plannedPrice': 100.0, 'category': 'Camping'},
+        ],
+      );
+
+      final localA = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Riding Gear', 'Wilderness', 'Other'],
+        items: [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Tent', 'plannedPrice': 100.0, 'category': 'Wilderness'},
+        ],
+        extra: {
+          'categoryRenames': {'Camping': 'Wilderness'},
+          'removedDefaultCategories': ['Camping'],
+        },
+      );
+
+      final remoteB = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Camping', 'Riding Gear', 'Other'],
+        items: [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Tent', 'plannedPrice': 150.0, 'category': 'Camping'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Sleeping Bag', 'plannedPrice': 80.0, 'category': 'Camping'},
+        ],
+      );
+
+      final merged = SyncMerge.threeWayMerge(base: base, local: localA, remote: remoteB);
+      final items = merged['items'] as List;
+      final cats = merged['categories'] as List;
+
+      expect(items.firstWhere((i) => i['id'] == 'i1')['category'], equals('Wilderness'));
+      expect(items.firstWhere((i) => i['id'] == 'i2')['category'], equals('Wilderness'));
+      expect(cats, contains('Wilderness'));
+      expect(cats, isNot(contains('Camping')));
+      expect(merged['categoryRenames'], equals({'Camping': 'Wilderness'}));
+    });
+
+    test('SM-11 & SM-12: resolves rename chains A->B->C and protects against cycles in normalizeCategories', () {
+      final chained = _makeSnapshot(
+        categories: ['CatA', 'CatB', 'CatC', 'Other'],
+        items: [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Item1', 'plannedPrice': 10.0, 'category': 'CatA'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Item2', 'plannedPrice': 20.0, 'category': 'CatB'},
+        ],
+        extra: {
+          'categoryRenames': {'CatA': 'CatB', 'CatB': 'CatC'},
+        },
+      );
+
+      final normalized = SyncMerge.normalizeCategories(chained);
+      final items = normalized['items'] as List;
+      final cats = normalized['categories'] as List;
+      expect(items.firstWhere((i) => i['id'] == 'i1')['category'], equals('CatC'));
+      expect(items.firstWhere((i) => i['id'] == 'i2')['category'], equals('CatC'));
+      expect(normalized['categoryRenames'], equals({'CatA': 'CatC', 'CatB': 'CatC'}));
+      expect(cats, isNot(contains('CatA')));
+      expect(cats, isNot(contains('CatB')));
+      expect(cats, contains('CatC'));
+
+      // Direct cycle + entry leading into cycle: drop all involved keys & idempotent
+      final cyclic = _makeSnapshot(
+        categories: ['Alpha', 'Beta', 'Gamma', 'Other'],
+        items: [
+          {'id': 'P', 'groupId': 'g1', 'name': 'Item P', 'plannedPrice': 10.0, 'category': 'Alpha'},
+          {'id': 'Q', 'groupId': 'g1', 'name': 'Item Q', 'plannedPrice': 20.0, 'category': 'Beta'},
+          {'id': 'R', 'groupId': 'g1', 'name': 'Item R', 'plannedPrice': 30.0, 'category': 'Gamma'},
+        ],
+        extra: {
+          'categoryRenames': {'Alpha': 'Beta', 'Beta': 'Alpha', 'Gamma': 'Alpha'},
+        },
+      );
+      final cycleSafe = SyncMerge.normalizeCategories(cyclic);
+      final cycleItems = cycleSafe['items'] as List;
+      expect(cycleItems.firstWhere((i) => i['id'] == 'P')['category'], equals('Alpha'));
+      expect(cycleItems.firstWhere((i) => i['id'] == 'Q')['category'], equals('Beta'));
+      expect(cycleItems.firstWhere((i) => i['id'] == 'R')['category'], equals('Gamma'));
+      expect(cycleSafe.containsKey('categoryRenames'), isFalse);
+      expect(SyncMerge.deepEquals(SyncMerge.normalizeCategories(cycleSafe), cycleSafe), isTrue);
+
+      // General idempotence for chain & delete fixtures
+      expect(SyncMerge.deepEquals(SyncMerge.normalizeCategories(normalized), normalized), isTrue);
+      final deleteFixture = _makeSnapshot(
+        categories: ['Entertainment', 'Other'],
+        items: [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Movie', 'plannedPrice': 20.0, 'category': 'Entertainment'},
+        ],
+        extra: {
+          'categoryRenames': {'Entertainment': 'Other'},
+          'removedDefaultCategories': ['Entertainment'],
+        },
+      );
+      final delOnce = SyncMerge.normalizeCategories(deleteFixture);
+      expect(SyncMerge.deepEquals(SyncMerge.normalizeCategories(delOnce), delOnce), isTrue);
+    });
+
+    test('SM-15: rename-only change does not count as item edit in either merge direction while preserving real conflicts', () {
+      final base = _makeSnapshot(
+        groups: [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false},
+        ],
+        categories: ['Camping', 'Other'],
+        items: [
+          {'id': 'X', 'groupId': 'g1', 'name': 'Tent', 'plannedPrice': 100.0, 'category': 'Camping'},
+        ],
+      );
+
+      final deviceA = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Hiking', 'Other'],
+        items: [
+          {'id': 'X', 'groupId': 'g1', 'name': 'Tent', 'plannedPrice': 100.0, 'category': 'Hiking'},
+        ],
+        extra: {
+          'categoryRenames': {'Camping': 'Hiking'},
+          'removedDefaultCategories': ['Camping'],
+        },
+      );
+
+      final deviceB = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Camping', 'Other'],
+        items: [
+          {'id': 'X', 'groupId': 'g1', 'name': 'Tent', 'plannedPrice': 250.0, 'category': 'Camping'},
+        ],
+      );
+
+      final mergeAB = SyncMerge.threeWayMerge(base: base, local: deviceA, remote: deviceB);
+      final itemAB = (mergeAB['items'] as List).firstWhere((i) => i['id'] == 'X') as Map<String, dynamic>;
+      expect(itemAB['category'], equals('Hiking'));
+      expect(itemAB['plannedPrice'], equals(250.0));
+      expect(mergeAB['categories'], isNot(contains('Camping')));
+      expect(mergeAB['categories'], contains('Hiking'));
+
+      final mergeBA = SyncMerge.threeWayMerge(base: base, local: deviceB, remote: deviceA);
+      final itemBA = (mergeBA['items'] as List).firstWhere((i) => i['id'] == 'X') as Map<String, dynamic>;
+      expect(itemBA['category'], equals('Hiking'));
+      expect(itemBA['plannedPrice'], equals(250.0));
+      expect(mergeBA['categories'], isNot(contains('Camping')));
+      expect(mergeBA['categories'], contains('Hiking'));
+
+      // Real conflicting edit (both sides change price) still prefers local
+      final deviceAConflict = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Hiking', 'Other'],
+        items: [
+          {'id': 'X', 'groupId': 'g1', 'name': 'Tent', 'plannedPrice': 180.0, 'category': 'Hiking'},
+        ],
+        extra: {
+          'categoryRenames': {'Camping': 'Hiking'},
+          'removedDefaultCategories': ['Camping'],
+        },
+      );
+      final mergeConflict = SyncMerge.threeWayMerge(base: base, local: deviceAConflict, remote: deviceB);
+      final itemConflict = (mergeConflict['items'] as List).firstWhere((i) => i['id'] == 'X') as Map<String, dynamic>;
+      expect(itemConflict['category'], equals('Hiking'));
+      expect(itemConflict['plannedPrice'], equals(180.0));
+    });
+
+    test('SM-13: moves late-arriving items from deleted category to fallback during three-way merge', () {
+      final base = _makeSnapshot(
+        groups: [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false},
+        ],
+        categories: ['Entertainment', 'Other'],
+        items: [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Movie', 'plannedPrice': 20.0, 'category': 'Entertainment'},
+        ],
+      );
+
+      final localDeleted = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Other'],
+        items: [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Movie', 'plannedPrice': 20.0, 'category': 'Other'},
+        ],
+        extra: {
+          'categoryRenames': {'Entertainment': 'Other'},
+          'removedDefaultCategories': ['Entertainment'],
+        },
+      );
+
+      final remoteLate = _makeSnapshot(
+        groups: List<Map<String, dynamic>>.from(base['groups'] as List),
+        categories: ['Entertainment', 'Other'],
+        items: [
+          ...(base['items'] as List).cast<Map<String, dynamic>>(),
+          {'id': 'i_late', 'groupId': 'g1', 'name': 'Concert', 'plannedPrice': 50.0, 'category': 'Entertainment'},
+        ],
+      );
+
+      final merged = SyncMerge.threeWayMerge(base: base, local: localDeleted, remote: remoteLate);
+      final items = merged['items'] as List;
+      expect(items.firstWhere((i) => i['id'] == 'i_late')['category'], equals('Other'));
+      expect(merged['categories'], isNot(contains('Entertainment')));
+    });
+
+    test('SM-14: old snapshot without categoryRenames or removedDefaultCategories passes normalizeCategories unchanged', () {
+      final legacy = _makeSnapshot(
+        categories: ['Camping', 'Other'],
+        items: [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Tent', 'plannedPrice': 100.0, 'category': 'Camping'},
+        ],
+      );
+
+      final normalized = SyncMerge.normalizeCategories(legacy);
+      expect(normalized.containsKey('categoryRenames'), isFalse);
+      expect(normalized.containsKey('removedDefaultCategories'), isFalse);
+      expect((normalized['items'] as List).single['category'], equals('Camping'));
+      expect(normalized['categories'], equals(['Camping', 'Other']));
+    });
   });
 }

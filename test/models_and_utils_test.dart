@@ -333,6 +333,55 @@ void main() {
       expect(cats.last, equals('Other'));
     });
 
+    test('CAT-04: rename chain A->B->C, rename back A->B->A without cycle, and default suppression on reload', () async {
+      await CategoryManager.loadCategories();
+
+      // Rename default Camping -> Outdoors and verify reload does not re-add Camping
+      await CategoryManager.renameCategory('Camping', 'Outdoors');
+      final initialCats = await CategoryManager.loadCategories();
+      final updated = initialCats.map((c) => c == 'Camping' ? 'Outdoors' : c).toList();
+      await CategoryManager.saveCategories(updated);
+
+      final reloaded = await CategoryManager.loadCategories();
+      expect(reloaded, isNot(contains('Camping')));
+      expect(reloaded, contains('Outdoors'));
+      expect(await CategoryManager.loadRemovedDefaultCategories(), contains('Camping'));
+
+      // Chain A -> B -> C
+      await CategoryManager.renameCategory('CatA', 'CatB');
+      await CategoryManager.renameCategory('CatB', 'CatC');
+      expect(await CategoryManager.loadCategoryRenames(), containsPair('CatA', 'CatC'));
+      expect(await CategoryManager.loadCategoryRenames(), containsPair('CatB', 'CatC'));
+
+      // Rename back C -> CatA (no cycle, CatA key deleted)
+      await CategoryManager.renameCategory('CatC', 'CatA');
+      final renames = await CategoryManager.loadCategoryRenames();
+      expect(renames.containsKey('CatA'), isFalse);
+      expect(renames['CatB'], equals('CatA'));
+      expect(renames['CatC'], equals('CatA'));
+    });
+
+    test('CAT-05: re-creating a previously renamed category keeps moved custom icon on renamed target', () async {
+      await CategoryManager.saveCategoryIcon('Camping', Icons.flight);
+      await CategoryManager.renameCategory('Camping', 'Wild Camping');
+      final catsAfterRename = await CategoryManager.loadCategories();
+      await CategoryManager.saveCategories(
+        catsAfterRename.map((c) => c == 'Camping' ? 'Wild Camping' : c).toList(),
+      );
+
+      // Re-create Camping
+      await CategoryManager.recreateCategory('Camping');
+      final catsWithCamping = [...await CategoryManager.loadCategories(), 'Camping'];
+      await CategoryManager.saveCategories(catsWithCamping);
+
+      expect((await CategoryManager.loadCategoryRenames()).containsKey('Camping'), isFalse);
+      expect(await CategoryManager.loadRemovedDefaultCategories(), isNot(contains('Camping')));
+      await CategoryManager.loadCategories();
+      // Custom icon moved onto Wild Camping and is no longer overriding Camping
+      expect(CategoryConstants.getIcon('Wild Camping'), equals(Icons.flight));
+      expect(CategoryConstants.getIcon('Camping'), equals(CategoryConstants.predefinedIcons['Camping']));
+    });
+
     test('FMT-01: formats Indian grouping, decimals, and negative amounts', () async {
       await CurrencyManager.saveCurrencySymbol('₹');
       expect(formatCurrency(250000), equals('₹2,50,000'));
@@ -511,6 +560,53 @@ void main() {
 
       expect(ok, isTrue);
       expect((await repo.getItems()).single.name, equals('Helmet'));
+    });
+
+    test('BKP-09: legacy backup without categoryRenames or removedDefaultCategories loads unchanged and merge normalizes old categories', () async {
+      final oldJson = jsonEncode({
+        'app': 'Purchase Tracker',
+        'version': '2.3.0',
+        'groups': [
+          {'id': 'g_old', 'name': 'Old Trip'}
+        ],
+        'subGroups': [],
+        'categories': ['Camping', 'Other'],
+        'items': [
+          {'id': 'i_old', 'groupId': 'g_old', 'name': 'Tent', 'plannedPrice': 99.0, 'category': 'Camping'}
+        ],
+      });
+
+      final restored = await backupService.restoreFromRawJson(oldJson, merge: false);
+      expect(restored, isTrue);
+      expect(await CategoryManager.loadCategoryRenames(), isEmpty);
+      expect(await CategoryManager.loadRemovedDefaultCategories(), isEmpty);
+      expect((await repo.getItems()).single.category, equals('Camping'));
+
+      // Rename Camping -> Outdoors locally, then merge-import old item with 'Camping'
+      await CategoryManager.renameCategory('Camping', 'Outdoors');
+      final cats = await CategoryManager.loadCategories();
+      await CategoryManager.saveCategories(cats.where((c) => c != 'Camping').toList()..add('Outdoors'));
+      await repo.saveItems([
+        PurchaseItem(id: 'i_old', groupId: 'g_old', name: 'Tent', plannedPrice: 99, category: 'Outdoors'),
+      ]);
+
+      final mergeOld = await backupService.restoreFromRawJson(
+        jsonEncode({
+          'groups': [
+            {'id': 'g_old', 'name': 'Old Trip'}
+          ],
+          'categories': ['Camping', 'Other'],
+          'items': [
+            {'id': 'i_incoming', 'groupId': 'g_old', 'name': 'Stove', 'plannedPrice': 50.0, 'category': 'Camping'}
+          ],
+        }),
+        merge: true,
+      );
+      expect(mergeOld, isTrue);
+      final mergedItems = await repo.getItems();
+      expect(mergedItems.firstWhere((i) => i.name == 'Stove').category, equals('Outdoors'));
+      final exported = await backupService.createBackupData();
+      expect(exported['categories'], isNot(contains('Camping')));
     });
   });
 }

@@ -13,6 +13,7 @@ import '../models/purchase_item.dart';
 import '../models/sub_group.dart';
 import '../repositories/purchase_repository.dart';
 import '../utils/formatters.dart';
+import 'sync_merge.dart';
 
 class BackupService {
   static const String _unknownRootFieldsKey = 'backup_unknown_root_fields_v1';
@@ -24,6 +25,8 @@ class BackupService {
     'subGroups',
     'categories',
     'customCategoryIcons',
+    'categoryRenames',
+    'removedDefaultCategories',
     'currencySymbol',
     'items',
   };
@@ -65,6 +68,27 @@ class BackupService {
     'com.pj.purchase_tracker/file_picker',
   );
 
+  Future<void> normalizeStoredCategoriesIfNeeded() async {
+    final rawRenames = await CategoryManager.loadCategoryRenames();
+    final resolved = CategoryManager.resolveRenameChains(rawRenames);
+    if (resolved.isEmpty) return;
+
+    final items = await _repository.getItems();
+    bool itemsChanged = false;
+    final updatedItems = items.map((item) {
+      final mapped = resolved[item.category] ?? item.category;
+      if (mapped != item.category) {
+        itemsChanged = true;
+        return item.copyWith(category: mapped);
+      }
+      return item;
+    }).toList();
+
+    if (itemsChanged) {
+      await _repository.saveItems(updatedItems);
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // CREATE BACKUP JSON
   // ---------------------------------------------------------------------------
@@ -76,6 +100,8 @@ class BackupService {
     final items = await _repository.getItems();
     final categories = await CategoryManager.loadCategories();
     final customIcons = await CategoryManager.exportCustomIconsForJson();
+    final categoryRenames = await CategoryManager.loadCategoryRenames();
+    final removedDefaultCategories = await CategoryManager.loadRemovedDefaultCategories();
     final unknownFields = await loadUnknownRootFields();
 
     final Map<String, dynamic> backupData = {
@@ -86,6 +112,9 @@ class BackupService {
       'subGroups': subGroups.map((sg) => sg.toMap()).toList(),
       'categories': categories,
       if (customIcons.isNotEmpty) 'customCategoryIcons': customIcons,
+      if (categoryRenames.isNotEmpty) 'categoryRenames': categoryRenames,
+      if (removedDefaultCategories.isNotEmpty)
+        'removedDefaultCategories': removedDefaultCategories,
       'currencySymbol': CurrencyManager.currentSymbol,
       'items': items.map((i) => i.toMap()).toList(),
     };
@@ -96,7 +125,7 @@ class BackupService {
       }
     }
 
-    return backupData;
+    return SyncMerge.normalizeCategories(backupData);
   }
 
   Future<String> createBackupJson() async {
@@ -204,53 +233,76 @@ class BackupService {
       List<String> newCategories = [];
       String? newCurrencySymbol;
       Map<String, dynamic>? incomingCustomIcons;
+      Map<String, String> incomingCategoryRenames = {};
+      List<String> incomingRemovedDefaults = [];
       final Map<String, dynamic> incomingUnknownFields = {};
       bool hasSchemaMap = false;
       bool hasSubGroupsKey = false;
       bool hasItemsKey = false;
 
       if (decoded is Map<String, dynamic>) {
-        hasSubGroupsKey = decoded['subGroups'] is List;
-        hasItemsKey = decoded['items'] is List;
-        hasSchemaMap = decoded['groups'] is List ||
+        final normalizedIncoming = SyncMerge.normalizeCategories(decoded);
+        hasSubGroupsKey = normalizedIncoming['subGroups'] is List;
+        hasItemsKey = normalizedIncoming['items'] is List;
+        hasSchemaMap = normalizedIncoming['groups'] is List ||
             hasSubGroupsKey ||
             hasItemsKey ||
-            decoded['categories'] is List;
+            normalizedIncoming['categories'] is List;
 
-        if (decoded['groups'] != null && decoded['groups'] is List) {
-          for (final g in decoded['groups']) {
+        if (normalizedIncoming['groups'] != null && normalizedIncoming['groups'] is List) {
+          for (final g in normalizedIncoming['groups']) {
             if (g is Map) newGroups.add(PurchaseGroup.fromMap(Map<String, dynamic>.from(g)));
           }
         }
 
         if (hasSubGroupsKey) {
-          for (final sg in decoded['subGroups']) {
+          for (final sg in normalizedIncoming['subGroups']) {
             if (sg is Map) newSubGroups.add(SubGroup.fromMap(Map<String, dynamic>.from(sg)));
           }
         }
 
         if (hasItemsKey) {
-          for (final i in decoded['items']) {
+          for (final i in normalizedIncoming['items']) {
             if (i is Map) newItems.add(PurchaseItem.fromMap(Map<String, dynamic>.from(i)));
           }
         }
 
-        if (decoded['categories'] != null && decoded['categories'] is List) {
-          for (final c in decoded['categories']) {
+        if (normalizedIncoming['categories'] != null && normalizedIncoming['categories'] is List) {
+          for (final c in normalizedIncoming['categories']) {
             newCategories.add(c.toString());
           }
         }
 
-        if (decoded['customCategoryIcons'] is Map) {
-          incomingCustomIcons = Map<String, dynamic>.from(decoded['customCategoryIcons'] as Map);
+        if (normalizedIncoming['customCategoryIcons'] is Map) {
+          incomingCustomIcons = Map<String, dynamic>.from(
+            normalizedIncoming['customCategoryIcons'] as Map,
+          );
         }
 
-        if (decoded['currencySymbol'] is String &&
-            (decoded['currencySymbol'] as String).trim().isNotEmpty) {
-          newCurrencySymbol = (decoded['currencySymbol'] as String).trim();
+        if (normalizedIncoming['categoryRenames'] is Map) {
+          (normalizedIncoming['categoryRenames'] as Map).forEach((k, v) {
+            final key = k.toString().trim();
+            final val = v?.toString().trim() ?? '';
+            if (key.isNotEmpty && val.isNotEmpty && key != val) {
+              incomingCategoryRenames[key] = val;
+            }
+          });
         }
 
-        for (final entry in decoded.entries) {
+        if (normalizedIncoming['removedDefaultCategories'] is List) {
+          incomingRemovedDefaults = (normalizedIncoming['removedDefaultCategories'] as List)
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty)
+              .toSet()
+              .toList();
+        }
+
+        if (normalizedIncoming['currencySymbol'] is String &&
+            (normalizedIncoming['currencySymbol'] as String).trim().isNotEmpty) {
+          newCurrencySymbol = (normalizedIncoming['currencySymbol'] as String).trim();
+        }
+
+        for (final entry in normalizedIncoming.entries) {
           if (!knownRootKeys.contains(entry.key)) {
             incomingUnknownFields[entry.key] = entry.value;
           }
@@ -341,15 +393,54 @@ class BackupService {
           }
         }
 
-        // 4. Merge Categories
-        final mergedCategories = {...existingCategories, ...newCategories}.toList();
+        // 4. Merge Categories, Renames, and Removed Defaults + Normalize
+        final existingRenames = await CategoryManager.loadCategoryRenames();
+        final existingRemovedDefaults = await CategoryManager.loadRemovedDefaultCategories();
+        final combinedRenames = <String, String>{...incomingCategoryRenames, ...existingRenames};
+        final combinedRemoved = <String>{...existingRemovedDefaults, ...incomingRemovedDefaults}.toList();
+        final mergedCategoriesRaw = {...existingCategories, ...newCategories}.toList();
+
+        final existingIcons = await CategoryManager.exportCustomIconsForJson();
+        final combinedIcons = <String, dynamic>{
+          ...existingIcons,
+          if (incomingCustomIcons != null) ...incomingCustomIcons,
+        };
+
+        final normalizedMerged = SyncMerge.normalizeCategories({
+          'items': existingItems.map((i) => i.toMap()).toList(),
+          'categories': mergedCategoriesRaw,
+          if (combinedIcons.isNotEmpty) 'customCategoryIcons': combinedIcons,
+          if (combinedRenames.isNotEmpty) 'categoryRenames': combinedRenames,
+          if (combinedRemoved.isNotEmpty) 'removedDefaultCategories': combinedRemoved,
+        });
+
+        final normalizedItems = (normalizedMerged['items'] as List)
+            .map((e) => PurchaseItem.fromMap(Map<String, dynamic>.from(e as Map)))
+            .toList();
+        final normalizedCats = (normalizedMerged['categories'] as List)
+            .map((e) => e.toString())
+            .toList();
+        final normalizedRenames = normalizedMerged['categoryRenames'] is Map
+            ? Map<String, String>.from(
+                (normalizedMerged['categoryRenames'] as Map)
+                    .map((k, v) => MapEntry(k.toString(), v.toString())),
+              )
+            : <String, String>{};
+        final normalizedRemoved = normalizedMerged['removedDefaultCategories'] is List
+            ? (normalizedMerged['removedDefaultCategories'] as List).map((e) => e.toString()).toList()
+            : <String>[];
 
         await _repository.saveGroups(existingGroups);
         await _repository.saveSubGroups(existingSubGroups);
-        await _repository.saveItems(existingItems);
-        await CategoryManager.saveCategories(mergedCategories);
-        if (incomingCustomIcons != null) {
-          await CategoryManager.importCustomIconsFromJson(incomingCustomIcons, replace: false);
+        await _repository.saveItems(normalizedItems);
+        await CategoryManager.saveCategoryRenames(normalizedRenames);
+        await CategoryManager.saveRemovedDefaultCategories(normalizedRemoved);
+        await CategoryManager.saveCategories(normalizedCats);
+        if (normalizedMerged['customCategoryIcons'] is Map) {
+          await CategoryManager.importCustomIconsFromJson(
+            normalizedMerged['customCategoryIcons'],
+            replace: true,
+          );
         }
         if (incomingUnknownFields.isNotEmpty) {
           final existingUnknown = await loadUnknownRootFields();
@@ -377,6 +468,8 @@ class BackupService {
           if (hasItemsKey) {
             await _repository.saveItems(newItems);
           }
+          await CategoryManager.saveCategoryRenames(incomingCategoryRenames);
+          await CategoryManager.saveRemovedDefaultCategories(incomingRemovedDefaults);
           if (newCategories.isNotEmpty) {
             await CategoryManager.saveCategories(newCategories);
           }
@@ -387,7 +480,15 @@ class BackupService {
           await CurrencyManager.saveCurrencySymbol(newCurrencySymbol ?? '₹');
           await saveUnknownRootFields(incomingUnknownFields);
         } else if (newItems.isNotEmpty) {
-          await _repository.saveItems(newItems);
+          final existingRenames = await CategoryManager.loadCategoryRenames();
+          final normalized = SyncMerge.normalizeCategories({
+            'items': newItems.map((i) => i.toMap()).toList(),
+            if (existingRenames.isNotEmpty) 'categoryRenames': existingRenames,
+          });
+          final normalizedList = (normalized['items'] as List)
+              .map((e) => PurchaseItem.fromMap(Map<String, dynamic>.from(e as Map)))
+              .toList();
+          await _repository.saveItems(normalizedList);
         }
       }
 
