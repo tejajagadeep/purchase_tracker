@@ -283,6 +283,258 @@ void main() {
       expect(putCount, equals(1));
     });
 
+    test('GHS-10: skips unnecessary GitHub PUT when only exportedAt differs from last synced snapshot', () async {
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'My Group')]);
+
+      int putCount = 0;
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse({'groups': [], 'items': []}, sha: 's1'), 200);
+        }
+        putCount++;
+        return http.Response(jsonEncode({'content': {'sha': 's2'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true);
+      await syncService.saveCredentials(creds);
+
+      await syncService.pushToGitHub(creds);
+      expect(putCount, equals(1));
+
+      // Second push without data changes (only exportedAt changes) should skip PUT
+      await syncService.pushToGitHub(creds);
+      expect(putCount, equals(1));
+    });
+
+    test('GHS-11: round-trips customCategoryIcons, currencySymbol, and unknown top-level fields across sync', () async {
+      final remotePayload = {
+        'app': 'Purchase Tracker',
+        'version': '2.3.6',
+        'exportedAt': '2026-10-01T10:00:00.000',
+        'groups': [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false}
+        ],
+        'subGroups': [],
+        'categories': ['Food & Dining', 'Other'],
+        'customCategoryIcons': {'Food & Dining': 'restaurant'},
+        'currencySymbol': '\$',
+        'customExtraField': {'fromWeb': 42},
+        'items': [],
+      };
+
+      Map<String, dynamic>? pushedPayload;
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse(remotePayload, sha: 's1'), 200);
+        }
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        pushedPayload = jsonDecode(utf8.decode(base64.decode(body['content'] as String)))
+            as Map<String, dynamic>;
+        return http.Response(jsonEncode({'content': {'sha': 's2'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true);
+      await syncService.saveCredentials(creds);
+
+      // Pull from remote
+      final updated = await syncService.fetchLatestIfAutoSync();
+      expect(updated, isTrue);
+      expect(CurrencyManager.currentSymbol, equals('\$'));
+
+      // Make a local change and push back
+      final repo = PurchaseRepository();
+      await repo.saveRegularGroups([PurchaseGroup(id: 'g1', name: 'Trip Updated')]);
+      await syncService.pushToGitHub(creds);
+
+      expect(pushedPayload, isNotNull);
+      expect(pushedPayload!['currencySymbol'], equals('\$'));
+      expect(pushedPayload!['customCategoryIcons'], equals({'Food & Dining': 'restaurant'}));
+      expect(pushedPayload!['customExtraField'], equals({'fromWeb': 42}));
+    });
+
+    test('GHS-12: pushToGitHub uses persisted SHA, merges on 409/422 conflict, applies locally, and pushes with new remote SHA', () async {
+      final basePayload = {
+        'app': 'Purchase Tracker',
+        'version': '2.3.6',
+        'exportedAt': '2026-10-01T10:00:00.000',
+        'groups': [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false, 'createdAt': '2026-01-01T00:00:00.000'},
+        ],
+        'subGroups': [],
+        'categories': ['Other'],
+        'currencySymbol': '₹',
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Helmet', 'quantity': 1, 'plannedPrice': 2000.0, 'category': 'Other'},
+        ],
+      };
+
+      final remoteUpdatedPayload = {
+        'app': 'Purchase Tracker',
+        'version': '2.3.6',
+        'exportedAt': '2026-10-01T11:00:00.000',
+        'groups': [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false, 'createdAt': '2026-01-01T00:00:00.000'},
+        ],
+        'subGroups': [],
+        'categories': ['Other'],
+        'currencySymbol': '₹',
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Helmet Remote Updated', 'quantity': 1, 'plannedPrice': 2500.0, 'category': 'Other'},
+        ],
+      };
+
+      final requests = <String>[];
+      final putShas = <String?>[];
+      Map<String, dynamic>? finalPushed;
+
+      final client = MockClient((request) async {
+        requests.add(request.method);
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse(remoteUpdatedPayload, sha: 'sha_remote_2'), 200);
+        }
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        putShas.add(body['sha'] as String?);
+        if (putShas.length == 1) {
+          return http.Response(jsonEncode({'message': 'sha mismatch'}), 409);
+        }
+        finalPushed = jsonDecode(utf8.decode(base64.decode(body['content'] as String)))
+            as Map<String, dynamic>;
+        return http.Response(jsonEncode({'content': {'sha': 'sha_merged_3'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => true,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true);
+      await syncService.saveCredentials(creds);
+
+      // Seed local from base and persist SHA + base snapshot
+      await syncService.syncWithResolution(
+        creds,
+        remoteData: {...basePayload, '_sha': 'sha_base_1'},
+        mode: ConflictResolution.useRemote,
+      );
+
+      // Local edit on i1 only
+      final repo = PurchaseRepository();
+      final localItems = await repo.getItems();
+      final i1 = localItems.firstWhere((i) => i.id == 'i1');
+      final i2 = localItems.firstWhere((i) => i.id == 'i2');
+      await repo.saveItems([
+        i1.copyWith(plannedPrice: 1200.0),
+        i2,
+      ]);
+
+      final newSha = await syncService.pushToGitHub(creds);
+
+      expect(newSha, equals('sha_merged_3'));
+      // Direct PUT with persisted sha_base_1, then GET on 409, then PUT with sha_remote_2
+      expect(requests, equals(['PUT', 'GET', 'PUT']));
+      expect(putShas, equals(['sha_base_1', 'sha_remote_2']));
+      expect(finalPushed, isNotNull);
+      final pushedItems = finalPushed!['items'] as List;
+      expect(pushedItems.firstWhere((x) => x['id'] == 'i1')['plannedPrice'], equals(1200.0));
+      expect(pushedItems.firstWhere((x) => x['id'] == 'i2')['name'], equals('Helmet Remote Updated'));
+      expect(pushedItems.firstWhere((x) => x['id'] == 'i2')['plannedPrice'], equals(2500.0));
+
+      // Local storage and persisted SHA/snapshot are also updated
+      final storedItems = await repo.getItems();
+      expect(storedItems.firstWhere((x) => x.id == 'i2').name, equals('Helmet Remote Updated'));
+      expect(await syncService.loadLastSyncedSha(), equals('sha_merged_3'));
+    });
+
+    test('GHS-13: offline edit persists dirty flag and fetchLatestIfAutoSync merges instead of overwriting', () async {
+      final basePayload = {
+        'app': 'Purchase Tracker',
+        'version': '2.3.6',
+        'exportedAt': '2026-10-01T10:00:00.000',
+        'groups': [
+          {'id': 'g1', 'name': 'Trip', 'isTemplate': false, 'isPinned': false, 'createdAt': '2026-01-01T00:00:00.000'},
+        ],
+        'subGroups': [],
+        'categories': ['Other'],
+        'currencySymbol': '₹',
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+        ],
+      };
+      final remoteWhileOffline = {
+        ...basePayload,
+        'items': [
+          {'id': 'i1', 'groupId': 'g1', 'name': 'Jacket', 'quantity': 1, 'plannedPrice': 1000.0, 'category': 'Other'},
+          {'id': 'i2', 'groupId': 'g1', 'name': 'Added Remotely', 'quantity': 1, 'plannedPrice': 500.0, 'category': 'Other'},
+        ],
+      };
+
+      bool isOnline = true;
+      Map<String, dynamic>? pushedAfterReconnect;
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(_encodeGitHubFileResponse(remoteWhileOffline, sha: 'sha_rem_2'), 200);
+        }
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        pushedAfterReconnect = jsonDecode(utf8.decode(base64.decode(body['content'] as String)))
+            as Map<String, dynamic>;
+        return http.Response(jsonEncode({'content': {'sha': 'sha_synced_3'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => isOnline,
+      );
+      final creds = GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true);
+      await syncService.saveCredentials(creds);
+      await syncService.syncWithResolution(
+        creds,
+        remoteData: {...basePayload, '_sha': 'sha_base_1'},
+        mode: ConflictResolution.useRemote,
+      );
+
+      // Go offline and make a local edit
+      isOnline = false;
+      final repo = PurchaseRepository();
+      final items = await repo.getItems();
+      await repo.saveItems([
+        ...items,
+        PurchaseItem(id: 'i_offline', groupId: 'g1', name: 'Offline Item', plannedPrice: 300.0, category: 'Other'),
+      ]);
+
+      await expectLater(() => syncService.pushIfAutoSyncEnabled(), throwsException);
+      expect(await syncService.hasPendingChanges(), isTrue);
+
+      // New service instance simulates app restart while connectivity returns
+      isOnline = true;
+      final restartedService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => isOnline,
+      );
+      expect(await restartedService.hasPendingChanges(), isTrue);
+
+      final updated = await restartedService.fetchLatestIfAutoSync();
+      expect(updated, isTrue);
+      expect(await restartedService.hasPendingChanges(), isFalse);
+
+      final finalItems = await repo.getItems();
+      expect(finalItems.map((i) => i.id), containsAll(['i1', 'i_offline', 'i2']));
+      expect(pushedAfterReconnect, isNotNull);
+      expect(
+        (pushedAfterReconnect!['items'] as List).map((i) => i['id']),
+        containsAll(['i1', 'i_offline', 'i2']),
+      );
+    });
+
     test('GHS-09: fetchLatestIfAutoSync skips overwriting local data if local mutation happens mid-fetch', () async {
       final repo = PurchaseRepository();
       await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'Edited Locally')]);

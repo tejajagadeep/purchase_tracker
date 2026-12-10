@@ -1,0 +1,500 @@
+import 'dart:convert';
+import '../constants/app_constants.dart';
+
+class SyncMerge {
+  static const Set<String> knownRootKeys = {
+    'app',
+    'version',
+    'exportedAt',
+    'groups',
+    'subGroups',
+    'categories',
+    'customCategoryIcons',
+    'currencySymbol',
+    'items',
+  };
+
+  static const Set<String> _knownGroupKeys = {
+    'id',
+    'name',
+    'description',
+    'iconName',
+    'targetBudget',
+    'isTemplate',
+    'isPinned',
+    'createdAt',
+  };
+
+  static const Set<String> _knownSubGroupKeys = {
+    'id',
+    'groupId',
+    'name',
+    'targetBudget',
+    'isPinned',
+    'createdAt',
+  };
+
+  static const Set<String> _knownItemKeys = {
+    'id',
+    'groupId',
+    'subGroupId',
+    'name',
+    'quantity',
+    'plannedPrice',
+    'actualPrice',
+    'unitActualPrices',
+    'category',
+    'purchaseDates',
+    'isPurchased',
+    'isCompleted',
+    'notes',
+    'datePurchased',
+  };
+
+  static dynamic _cloneJson(dynamic val) {
+    if (val == null) return null;
+    return jsonDecode(jsonEncode(val));
+  }
+
+  static bool deepEquals(dynamic a, dynamic b) {
+    if (identical(a, b)) return true;
+    if (a is num && b is num) return a == b;
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (int i = 0; i < a.length; i++) {
+        if (!deepEquals(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    if (a is Map && b is Map) {
+      if (a.length != b.length) return false;
+      for (final key in a.keys) {
+        if (!b.containsKey(key)) return false;
+        if (!deepEquals(a[key], b[key])) return false;
+      }
+      return true;
+    }
+    return a == b;
+  }
+
+  static bool areSnapshotsEqualIgnoringExportedAt(
+    Map<String, dynamic> a,
+    Map<String, dynamic> b,
+  ) {
+    final copyA = Map<String, dynamic>.from(a)..remove('exportedAt');
+    final copyB = Map<String, dynamic>.from(b)..remove('exportedAt');
+    return deepEquals(copyA, copyB);
+  }
+
+  static Map<String, dynamic> _canonicalizeGroup(Map<String, dynamic> g) {
+    final out = <String, dynamic>{
+      'id': (g['id'] ?? '').toString(),
+      'name': (g['name'] ?? '').toString(),
+      'description': g['description'],
+      'iconName': (g['iconName'] ?? 'two_wheeler').toString(),
+      'targetBudget': g['targetBudget'] is num ? (g['targetBudget'] as num).toDouble() : null,
+      'isTemplate': g['isTemplate'] == true,
+      'isPinned': g['isPinned'] == true,
+      'createdAt': g['createdAt'],
+    };
+    for (final entry in g.entries) {
+      if (!_knownGroupKeys.contains(entry.key)) {
+        out[entry.key] = entry.value;
+      }
+    }
+    return out;
+  }
+
+  static Map<String, dynamic> _canonicalizeSubGroup(Map<String, dynamic> sg) {
+    final out = <String, dynamic>{
+      'id': (sg['id'] ?? '').toString(),
+      'groupId': (sg['groupId'] ?? '').toString(),
+      'name': (sg['name'] ?? '').toString(),
+      'targetBudget': sg['targetBudget'] is num ? (sg['targetBudget'] as num).toDouble() : null,
+      'isPinned': sg['isPinned'] == true,
+      'createdAt': sg['createdAt'],
+    };
+    for (final entry in sg.entries) {
+      if (!_knownSubGroupKeys.contains(entry.key)) {
+        out[entry.key] = entry.value;
+      }
+    }
+    return out;
+  }
+
+  static Map<String, dynamic> _canonicalizeItem(Map<String, dynamic> item) {
+    final dates = item['purchaseDates'] is List
+        ? List<dynamic>.from(item['purchaseDates'] as List)
+        : <dynamic>[];
+    final unitPrices = item['unitActualPrices'] is List
+        ? (item['unitActualPrices'] as List)
+            .map((p) => p is num ? p.toDouble() : null)
+            .toList()
+        : <double?>[];
+    final bool isCompleted = item['isCompleted'] != null
+        ? item['isCompleted'] == true
+        : item['isPurchased'] == true;
+    final int qty = item['quantity'] is num ? (item['quantity'] as num).toInt() : 1;
+    final double plannedPrice =
+        item['plannedPrice'] is num ? (item['plannedPrice'] as num).toDouble() : 0.0;
+    final double? actualPrice =
+        item['actualPrice'] is num ? (item['actualPrice'] as num).toDouble() : null;
+
+    final out = <String, dynamic>{
+      'id': (item['id'] ?? '').toString(),
+      'groupId': (item['groupId'] ?? 'bike_touring').toString(),
+      'subGroupId': item['subGroupId'],
+      'name': (item['name'] ?? '').toString(),
+      'quantity': qty < 1 ? 1 : qty,
+      'plannedPrice': plannedPrice,
+      'actualPrice': actualPrice,
+      'unitActualPrices': unitPrices,
+      'category': (item['category'] ?? 'Other').toString(),
+      'purchaseDates': dates,
+      'isCompleted': isCompleted,
+      'notes': item['notes'],
+      'datePurchased': item['datePurchased'] ?? (dates.isNotEmpty ? dates.last : null),
+    };
+    for (final entry in item.entries) {
+      if (!_knownItemKeys.contains(entry.key)) {
+        out[entry.key] = entry.value;
+      }
+    }
+    return out;
+  }
+
+  static Map<String, Map<String, dynamic>> _toIdMap(dynamic list) {
+    final map = <String, Map<String, dynamic>>{};
+    if (list is! List) return map;
+    for (final entry in list) {
+      if (entry is! Map) continue;
+      final typed = Map<String, dynamic>.from(entry);
+      final id = (typed['id'] ?? '').toString();
+      if (id.isEmpty) continue;
+      map[id] = typed;
+    }
+    return map;
+  }
+
+  static ({
+    List<Map<String, dynamic>> merged,
+    List<({Map<String, dynamic> entity, String source})> sources,
+  }) _mergeEntityList(
+    dynamic baseList,
+    dynamic localList,
+    dynamic remoteList,
+    Map<String, dynamic> Function(Map<String, dynamic>) canonicalize,
+  ) {
+    final baseById = _toIdMap(baseList);
+    final localById = _toIdMap(localList);
+    final remoteById = _toIdMap(remoteList);
+
+    ({Map<String, dynamic> entity, String source})? resolve(String id) {
+      final b = baseById[id];
+      final l = localById[id];
+      final r = remoteById[id];
+
+      if (b != null) {
+        if (l != null && r != null) {
+          final localChanged = !deepEquals(canonicalize(b), canonicalize(l));
+          final remoteChanged = !deepEquals(canonicalize(b), canonicalize(r));
+          if (!localChanged && remoteChanged) {
+            return (
+              entity: Map<String, dynamic>.from(_cloneJson(r) as Map),
+              source: 'remote',
+            );
+          }
+          return (
+            entity: Map<String, dynamic>.from(_cloneJson(l) as Map),
+            source: localChanged ? 'local' : 'unchanged',
+          );
+        }
+        if (l != null && r == null) {
+          final localChanged = !deepEquals(canonicalize(b), canonicalize(l));
+          return localChanged
+              ? (
+                  entity: Map<String, dynamic>.from(_cloneJson(l) as Map),
+                  source: 'local',
+                )
+              : null;
+        }
+        if (l == null && r != null) {
+          final remoteChanged = !deepEquals(canonicalize(b), canonicalize(r));
+          return remoteChanged
+              ? (
+                  entity: Map<String, dynamic>.from(_cloneJson(r) as Map),
+                  source: 'remote',
+                )
+              : null;
+        }
+        return null;
+      }
+
+      if (l != null) {
+        return (
+          entity: Map<String, dynamic>.from(_cloneJson(l) as Map),
+          source: 'local',
+        );
+      }
+      if (r != null) {
+        return (
+          entity: Map<String, dynamic>.from(_cloneJson(r) as Map),
+          source: 'remote',
+        );
+      }
+      return null;
+    }
+
+    final merged = <Map<String, dynamic>>[];
+    final sources = <({Map<String, dynamic> entity, String source})>[];
+    final seen = <String>{};
+
+    for (final list in [
+      if (localList is List) localList else const <dynamic>[],
+      if (remoteList is List) remoteList else const <dynamic>[],
+    ]) {
+      for (final entry in list) {
+        if (entry is! Map) continue;
+        final id = (entry['id'] ?? '').toString();
+        if (id.isEmpty || seen.contains(id)) continue;
+        seen.add(id);
+        final resolved = resolve(id);
+        if (resolved != null) {
+          merged.add(resolved.entity);
+          sources.add(resolved);
+        }
+      }
+    }
+
+    return (merged: merged, sources: sources);
+  }
+
+  static List<String> _toCatList(Map<String, dynamic>? obj) {
+    final raw = obj?['categories'];
+    if (raw is! List) return <String>[];
+    return raw.map((c) => c.toString()).where((c) => c.isNotEmpty).toList();
+  }
+
+  static List<String> _sortCategories(List<String> list) {
+    final copy = List<String>.from(list);
+    copy.sort((a, b) {
+      if (a.toLowerCase() == 'other') return 1;
+      if (b.toLowerCase() == 'other') return -1;
+      return a.toLowerCase().compareTo(b.toLowerCase());
+    });
+    return copy;
+  }
+
+  static List<String> _mergeCategories(
+    Map<String, dynamic>? base,
+    Map<String, dynamic> local,
+    Map<String, dynamic> remote,
+    List<({Map<String, dynamic> entity, String source})> itemSources,
+  ) {
+    final baseCats = base != null ? _toCatList(base) : <String>[];
+    final localCats = _toCatList(local);
+    final remoteCats = _toCatList(remote);
+
+    final localSet = localCats.toSet();
+    final remoteSet = remoteCats.toSet();
+
+    final deletedByLocal = baseCats.where((c) => !localSet.contains(c)).toSet();
+    final deletedByRemote = baseCats.where((c) => !remoteSet.contains(c)).toSet();
+
+    final localUsedCats = <String>{};
+    final remoteUsedCats = <String>{};
+    for (final entry in itemSources) {
+      final cat = entry.entity['category']?.toString();
+      if (cat == null || cat.isEmpty) continue;
+      if (entry.source == 'local') localUsedCats.add(cat);
+      if (entry.source == 'remote') remoteUsedCats.add(cat);
+    }
+
+    final combined = <String>[];
+    final seenLower = <String>{};
+    void addCat(String c) {
+      final lower = c.toLowerCase();
+      if (seenLower.add(lower)) {
+        combined.add(c);
+      }
+    }
+
+    for (final c in localCats) {
+      if (deletedByRemote.contains(c) && !localUsedCats.contains(c)) continue;
+      addCat(c);
+    }
+
+    for (final c in remoteCats) {
+      if (deletedByLocal.contains(c) && !remoteUsedCats.contains(c)) continue;
+      addCat(c);
+    }
+
+    for (final entry in itemSources) {
+      final cat = entry.entity['category']?.toString();
+      if (cat != null &&
+          cat.isNotEmpty &&
+          (localSet.contains(cat) || remoteSet.contains(cat))) {
+        addCat(cat);
+      }
+    }
+
+    return _sortCategories(combined);
+  }
+
+  static String _normalizeCurrency(Map<String, dynamic>? obj) {
+    final val = obj?['currencySymbol'];
+    if (val is String && val.trim().isNotEmpty) {
+      return val.trim();
+    }
+    return '₹';
+  }
+
+  static Map<String, dynamic> _normalizeCustomIcons(Map<String, dynamic>? obj) {
+    final val = obj?['customCategoryIcons'];
+    if (val is Map) {
+      return Map<String, dynamic>.from(val);
+    }
+    return <String, dynamic>{};
+  }
+
+  static String _mergeCurrency(
+    Map<String, dynamic>? base,
+    Map<String, dynamic> local,
+    Map<String, dynamic> remote,
+  ) {
+    if (base == null) {
+      final localRaw = local['currencySymbol'];
+      final remoteRaw = remote['currencySymbol'];
+      final localHas = localRaw is String && localRaw.trim().isNotEmpty;
+      final remoteHas = remoteRaw is String && remoteRaw.trim().isNotEmpty;
+      if (localHas) return localRaw.trim();
+      if (remoteHas) return remoteRaw.trim();
+      return '₹';
+    }
+    final baseCur = _normalizeCurrency(base);
+    final localCur = _normalizeCurrency(local);
+    final remoteCur = _normalizeCurrency(remote);
+    if (localCur != baseCur) return localCur;
+    if (remoteCur != baseCur) return remoteCur;
+    return localCur;
+  }
+
+  static Map<String, dynamic> _mergeCustomCategoryIcons(
+    Map<String, dynamic>? base,
+    Map<String, dynamic> local,
+    Map<String, dynamic> remote,
+  ) {
+    final localIcons = _normalizeCustomIcons(local);
+    final remoteIcons = _normalizeCustomIcons(remote);
+    if (base == null) {
+      if (localIcons.isNotEmpty) {
+        return Map<String, dynamic>.from(_cloneJson(localIcons) as Map);
+      }
+      return Map<String, dynamic>.from(_cloneJson(remoteIcons) as Map);
+    }
+    final baseIcons = _normalizeCustomIcons(base);
+    final localChanged = !deepEquals(baseIcons, localIcons);
+    final remoteChanged = !deepEquals(baseIcons, remoteIcons);
+    if (localChanged) {
+      return Map<String, dynamic>.from(_cloneJson(localIcons) as Map);
+    }
+    if (remoteChanged) {
+      return Map<String, dynamic>.from(_cloneJson(remoteIcons) as Map);
+    }
+    return Map<String, dynamic>.from(_cloneJson(localIcons) as Map);
+  }
+
+  static Map<String, dynamic> _mergeUnknownRootFields(
+    Map<String, dynamic>? base,
+    Map<String, dynamic> local,
+    Map<String, dynamic> remote,
+  ) {
+    final result = <String, dynamic>{};
+    final keys = <String>{};
+    for (final obj in [base, local, remote]) {
+      if (obj == null) continue;
+      for (final k in obj.keys) {
+        if (!knownRootKeys.contains(k)) {
+          keys.add(k);
+        }
+      }
+    }
+
+    for (final k in keys) {
+      final inLocal = local.containsKey(k);
+      final inRemote = remote.containsKey(k);
+
+      if (base == null) {
+        if (inLocal) {
+          result[k] = _cloneJson(local[k]);
+        } else if (inRemote) {
+          result[k] = _cloneJson(remote[k]);
+        }
+        continue;
+      }
+
+      final inBase = base.containsKey(k);
+      final localChanged = inBase != inLocal || (inBase && !deepEquals(base[k], local[k]));
+      final remoteChanged = inBase != inRemote || (inBase && !deepEquals(base[k], remote[k]));
+
+      if (localChanged) {
+        if (inLocal) result[k] = _cloneJson(local[k]);
+      } else if (remoteChanged) {
+        if (inRemote) result[k] = _cloneJson(remote[k]);
+      } else if (inLocal) {
+        result[k] = _cloneJson(local[k]);
+      }
+    }
+
+    return result;
+  }
+
+  /// Pure three-way merge for Purchase Tracker JSON snapshots.
+  static Map<String, dynamic> threeWayMerge({
+    Map<String, dynamic>? base,
+    required Map<String, dynamic> local,
+    required Map<String, dynamic> remote,
+  }) {
+    final groupsRes = _mergeEntityList(
+      base?['groups'],
+      local['groups'],
+      remote['groups'],
+      _canonicalizeGroup,
+    );
+    final subGroupsRes = _mergeEntityList(
+      base?['subGroups'],
+      local['subGroups'],
+      remote['subGroups'],
+      _canonicalizeSubGroup,
+    );
+    final itemsRes = _mergeEntityList(
+      base?['items'],
+      local['items'],
+      remote['items'],
+      _canonicalizeItem,
+    );
+
+    final categories = _mergeCategories(base, local, remote, itemsRes.sources);
+    final currencySymbol = _mergeCurrency(base, local, remote);
+    final customCategoryIcons = _mergeCustomCategoryIcons(base, local, remote);
+    final unknownFields = _mergeUnknownRootFields(base, local, remote);
+
+    final out = <String, dynamic>{
+      'app': local['app'] ?? remote['app'] ?? base?['app'] ?? AppConstants.appName,
+      'version': local['version'] ?? remote['version'] ?? base?['version'] ?? AppConstants.appVersion,
+      'exportedAt': local['exportedAt'] ?? remote['exportedAt'] ?? DateTime.now().toIso8601String(),
+      'groups': groupsRes.merged,
+      'subGroups': subGroupsRes.merged,
+      'categories': categories,
+      if (customCategoryIcons.isNotEmpty) 'customCategoryIcons': customCategoryIcons,
+      'currencySymbol': currencySymbol,
+      'items': itemsRes.merged,
+    };
+
+    for (final entry in unknownFields.entries) {
+      out[entry.key] = entry.value;
+    }
+
+    return out;
+  }
+}

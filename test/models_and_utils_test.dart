@@ -281,6 +281,24 @@ void main() {
       expect(await repo.getItems(), isEmpty);
       expect(await repo.getSubGroups(), isEmpty);
     });
+
+    test('REPO-07: saveRegularGroups preserves template groups', () async {
+      await repo.saveGroups([
+        PurchaseGroup(id: 'g1', name: 'Regular 1'),
+        PurchaseGroup(id: 'tpl_1', name: 'Master Template', isTemplate: true),
+      ]);
+
+      await repo.saveRegularGroups([
+        PurchaseGroup(id: 'g1', name: 'Regular Updated', isPinned: true),
+        PurchaseGroup(id: 'g2', name: 'Regular 2'),
+      ]);
+
+      final regular = await repo.getGroups(includeTemplates: false);
+      final templates = await repo.getTemplateGroups();
+      expect(regular.map((g) => g.id), equals(['g1', 'g2']));
+      expect(templates.map((g) => g.id), equals(['tpl_1']));
+      expect(templates.single.name, equals('Master Template'));
+    });
   });
 
   group('CategoryManager & Formatters', () {
@@ -358,10 +376,52 @@ void main() {
       expect((decoded['items'] as List).length, equals(1));
     });
 
-    test('BKP-02: omits currencySymbol when using default rupee symbol', () async {
+    test('BKP-02: always writes currencySymbol including default rupee symbol', () async {
       await CurrencyManager.saveCurrencySymbol('₹');
       final decoded = jsonDecode(await backupService.createBackupJson()) as Map<String, dynamic>;
-      expect(decoded.containsKey('currencySymbol'), isFalse);
+      expect(decoded['currencySymbol'], equals('₹'));
+    });
+
+    test('BKP-08: round-trips customCategoryIcons, currencySymbol reset, and unknown root fields', () async {
+      await CategoryManager.saveCategoryIcon('Food & Dining', Icons.flight);
+      await CurrencyManager.saveCurrencySymbol('\$');
+
+      final rawWithExtras = {
+        'app': 'Purchase Tracker',
+        'version': AppConstants.appVersion,
+        'exportedAt': '2026-10-01T10:00:00.000',
+        'groups': [
+          {'id': 'g1', 'name': 'Trip'}
+        ],
+        'subGroups': [],
+        'categories': ['Food & Dining', 'Other'],
+        'customCategoryIcons': {
+          'Food & Dining': 'restaurant',
+          'FutureCat': 'future_web_icon_key',
+        },
+        'unknownTopLevelFlag': true,
+        'webMetadata': {'layout': 'grid', 'count': 3},
+        'items': [],
+      };
+
+      final restored = await backupService.restoreFromRawJson(
+        jsonEncode(rawWithExtras),
+        merge: false,
+      );
+      expect(restored, isTrue);
+      // Missing currencySymbol resets to default ₹
+      expect(CurrencyManager.currentSymbol, equals('₹'));
+      await CategoryManager.loadCategories();
+      expect(CategoryConstants.getIcon('Food & Dining'), equals(Icons.restaurant));
+
+      final exported = jsonDecode(await backupService.createBackupJson()) as Map<String, dynamic>;
+      expect(exported['currencySymbol'], equals('₹'));
+      expect(exported['customCategoryIcons'], equals({
+        'Food & Dining': 'restaurant',
+        'FutureCat': 'future_web_icon_key',
+      }));
+      expect(exported['unknownTopLevelFlag'], isTrue);
+      expect(exported['webMetadata'], equals({'layout': 'grid', 'count': 3}));
     });
 
     test('BKP-03: restoreFromRawJson(merge: false) clears existing items and subGroups when remote arrays are empty', () async {

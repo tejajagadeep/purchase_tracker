@@ -95,6 +95,55 @@ class CategoryConstants {
     Icons.category_outlined,
   ];
 
+  static const Map<String, IconData> selectableIconMap = {
+    'sports_motorsports': Icons.sports_motorsports,
+    'other_houses': Icons.other_houses,
+    'photo_camera': Icons.photo_camera,
+    'work': Icons.work,
+    'build': Icons.build,
+    'two_wheeler': Icons.two_wheeler,
+    'security': Icons.security,
+    'restaurant': Icons.restaurant,
+    'shopping_cart': Icons.shopping_cart,
+    'local_gas_station': Icons.local_gas_station,
+    'hotel': Icons.hotel,
+    'checkroom': Icons.checkroom,
+    'medical_services': Icons.medical_services,
+    'receipt_long': Icons.receipt_long,
+    'home': Icons.home,
+    'account_balance': Icons.account_balance,
+    'request_quote': Icons.request_quote,
+    'credit_card': Icons.credit_card,
+    'account_balance_wallet': Icons.account_balance_wallet,
+    'movie': Icons.movie,
+    'card_giftcard': Icons.card_giftcard,
+    'fitness_center': Icons.fitness_center,
+    'school': Icons.school,
+    'construction': Icons.construction,
+    'directions_car': Icons.directions_car,
+    'flight': Icons.flight,
+    'phone_iphone': Icons.phone_iphone,
+    'laptop': Icons.laptop,
+    'pets': Icons.pets,
+    'child_care': Icons.child_care,
+    'monetization_on': Icons.monetization_on,
+    'cleaning_services': Icons.cleaning_services,
+    'local_mall': Icons.local_mall,
+    'handshake': Icons.handshake,
+    'category_outlined': Icons.category_outlined,
+  };
+
+  static String? iconKeyForCodePoint(int codePoint) {
+    for (final entry in selectableIconMap.entries) {
+      if (entry.value.codePoint == codePoint) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  static IconData? iconForKey(String key) => selectableIconMap[key];
+
   static Map<String, int> _customIconsMap = {};
 
   static void setCustomIcons(Map<String, int> map) {
@@ -142,6 +191,7 @@ class CategoryConstants {
 class CategoryManager {
   static const String _categoriesKey = 'custom_categories_v1';
   static const String _categoryIconsKey = 'custom_category_icons_v1';
+  static const String _categoryIconKeysFallbackKey = 'custom_category_icon_keys_v1';
 
   static Future<List<String>> loadCategories() async {
     try {
@@ -193,7 +243,102 @@ class CategoryManager {
           }
         });
         CategoryConstants.setCustomIcons(map);
+      } else {
+        CategoryConstants.setCustomIcons({});
       }
+    } catch (_) {
+      CategoryConstants.setCustomIcons({});
+    }
+  }
+
+  static Future<Map<String, dynamic>> exportCustomIconsForJson() async {
+    final Map<String, dynamic> result = {};
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final String? rawFallback = prefs.getString(_categoryIconKeysFallbackKey);
+      if (rawFallback != null && rawFallback.isNotEmpty) {
+        final decodedFallback = jsonDecode(rawFallback);
+        if (decodedFallback is Map) {
+          decodedFallback.forEach((k, v) {
+            if (v != null) result[k.toString()] = v;
+          });
+        }
+      }
+      final String? jsonString = prefs.getString(_categoryIconsKey);
+      if (jsonString != null && jsonString.isNotEmpty) {
+        final decoded = jsonDecode(jsonString);
+        if (decoded is Map) {
+          decoded.forEach((k, v) {
+            if (v is int) {
+              final iconKey = CategoryConstants.iconKeyForCodePoint(v);
+              result[k.toString()] = iconKey ?? v;
+            }
+          });
+        }
+      }
+    } catch (_) {}
+    return result;
+  }
+
+  static Future<void> importCustomIconsFromJson(
+    dynamic rawIcons, {
+    bool replace = true,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final Map<String, int> intMap = {};
+      final Map<String, dynamic> fallbackMap = {};
+
+      if (!replace) {
+        final String? existingInt = prefs.getString(_categoryIconsKey);
+        if (existingInt != null && existingInt.isNotEmpty) {
+          final decoded = jsonDecode(existingInt);
+          if (decoded is Map) {
+            decoded.forEach((k, v) {
+              if (v is int) intMap[k.toString()] = v;
+            });
+          }
+        }
+        final String? existingFallback = prefs.getString(_categoryIconKeysFallbackKey);
+        if (existingFallback != null && existingFallback.isNotEmpty) {
+          final decoded = jsonDecode(existingFallback);
+          if (decoded is Map) {
+            decoded.forEach((k, v) {
+              fallbackMap[k.toString()] = v;
+            });
+          }
+        }
+      }
+
+      if (rawIcons is Map) {
+        rawIcons.forEach((key, value) {
+          final cat = key.toString();
+          if (value is String) {
+            final icon = CategoryConstants.iconForKey(value);
+            if (icon != null) {
+              intMap[cat] = icon.codePoint;
+              fallbackMap.remove(cat);
+            } else {
+              fallbackMap[cat] = value;
+            }
+          } else if (value is int) {
+            intMap[cat] = value;
+            fallbackMap.remove(cat);
+          }
+        });
+      }
+
+      if (intMap.isEmpty) {
+        await prefs.remove(_categoryIconsKey);
+      } else {
+        await prefs.setString(_categoryIconsKey, jsonEncode(intMap));
+      }
+      if (fallbackMap.isEmpty) {
+        await prefs.remove(_categoryIconKeysFallbackKey);
+      } else {
+        await prefs.setString(_categoryIconKeysFallbackKey, jsonEncode(fallbackMap));
+      }
+      CategoryConstants.setCustomIcons(intMap);
     } catch (_) {}
   }
 
@@ -213,6 +358,19 @@ class CategoryManager {
         if (v is int) intMap[k] = v;
       });
       CategoryConstants.setCustomIcons(intMap);
+
+      final String? rawFallback = prefs.getString(_categoryIconKeysFallbackKey);
+      if (rawFallback != null && rawFallback.isNotEmpty) {
+        final fbDecoded = jsonDecode(rawFallback);
+        if (fbDecoded is Map && fbDecoded.containsKey(category)) {
+          fbDecoded.remove(category);
+          if (fbDecoded.isEmpty) {
+            await prefs.remove(_categoryIconKeysFallbackKey);
+          } else {
+            await prefs.setString(_categoryIconKeysFallbackKey, jsonEncode(fbDecoded));
+          }
+        }
+      }
     } catch (_) {}
   }
 

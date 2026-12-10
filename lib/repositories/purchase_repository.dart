@@ -12,6 +12,7 @@ abstract class IPurchaseRepository {
   Future<List<PurchaseGroup>> getTemplateGroups();
   Future<List<PurchaseItem>> getTemplateItems({String? templateGroupId});
   Future<void> saveGroups(List<PurchaseGroup> groups);
+  Future<void> saveRegularGroups(List<PurchaseGroup> regularGroups);
   Future<void> deleteGroup(String groupId);
   Future<List<SubGroup>> getSubGroups({String? groupId});
   Future<void> saveSubGroups(List<SubGroup> subGroups);
@@ -83,6 +84,16 @@ class PurchaseRepository implements IPurchaseRepository {
           final List<dynamic> decoded = jsonDecode(jsonString);
           final list = decoded.map((g) => PurchaseGroup.fromMap(g)).toList();
           final filtered = includeTemplates ? list : list.where((g) => !g.isTemplate).toList();
+          if (!includeTemplates && filtered.isEmpty) {
+            final defaultGroup = PurchaseGroup(
+              id: 'bike_touring',
+              name: 'Main Purchase Group',
+              description: 'Default purchase group',
+              iconName: 'folder_outlined',
+            );
+            await saveGroups([...list, defaultGroup]);
+            return [defaultGroup];
+          }
           filtered.sort((a, b) {
             if (a.isPinned == b.isPinned) {
               return a.createdAt.compareTo(b.createdAt);
@@ -156,6 +167,16 @@ class PurchaseRepository implements IPurchaseRepository {
       final String encoded =
           jsonEncode(groups.map((g) => g.toMap()).toList());
       await prefs.setString(_groupsStorageKey, encoded);
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> saveRegularGroups(List<PurchaseGroup> regularGroups) async {
+    try {
+      final existingAll = await getGroups(includeTemplates: true);
+      final templates = existingAll.where((g) => g.isTemplate).toList();
+      final nonTemplates = regularGroups.where((g) => !g.isTemplate).toList();
+      await saveGroups([...nonTemplates, ...templates]);
     } catch (_) {}
   }
 

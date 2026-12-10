@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:purchase_tracker/constants/app_constants.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../constants/categories.dart';
 import '../models/purchase_group.dart';
@@ -14,7 +15,47 @@ import '../repositories/purchase_repository.dart';
 import '../utils/formatters.dart';
 
 class BackupService {
+  static const String _unknownRootFieldsKey = 'backup_unknown_root_fields_v1';
+  static const Set<String> knownRootKeys = {
+    'app',
+    'version',
+    'exportedAt',
+    'groups',
+    'subGroups',
+    'categories',
+    'customCategoryIcons',
+    'currencySymbol',
+    'items',
+  };
+
   final IPurchaseRepository _repository = PurchaseRepository();
+
+  Future<Map<String, dynamic>> loadUnknownRootFields() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_unknownRootFieldsKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  Future<void> saveUnknownRootFields(Map<String, dynamic> fields) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final sanitized = Map<String, dynamic>.from(fields)
+        ..removeWhere((key, _) => knownRootKeys.contains(key));
+      if (sanitized.isEmpty) {
+        await prefs.remove(_unknownRootFieldsKey);
+      } else {
+        await prefs.setString(_unknownRootFieldsKey, jsonEncode(sanitized));
+      }
+    } catch (_) {}
+  }
 
   // ---------------------------------------------------------------------------
   // Android Native File Picker Channel
@@ -28,12 +69,14 @@ class BackupService {
   // CREATE BACKUP JSON
   // ---------------------------------------------------------------------------
 
-  Future<String> createBackupJson() async {
+  Future<Map<String, dynamic>> createBackupData() async {
     await CurrencyManager.loadCurrencySymbol();
     final groups = await _repository.getGroups(includeTemplates: true);
     final subGroups = await _repository.getSubGroups();
     final items = await _repository.getItems();
     final categories = await CategoryManager.loadCategories();
+    final customIcons = await CategoryManager.exportCustomIconsForJson();
+    final unknownFields = await loadUnknownRootFields();
 
     final Map<String, dynamic> backupData = {
       'app': 'Purchase Tracker',
@@ -42,11 +85,22 @@ class BackupService {
       'groups': groups.map((g) => g.toMap()).toList(),
       'subGroups': subGroups.map((sg) => sg.toMap()).toList(),
       'categories': categories,
-      if (CurrencyManager.currentSymbol != '₹')
-        'currencySymbol': CurrencyManager.currentSymbol,
+      if (customIcons.isNotEmpty) 'customCategoryIcons': customIcons,
+      'currencySymbol': CurrencyManager.currentSymbol,
       'items': items.map((i) => i.toMap()).toList(),
     };
 
+    for (final entry in unknownFields.entries) {
+      if (!knownRootKeys.contains(entry.key)) {
+        backupData[entry.key] = entry.value;
+      }
+    }
+
+    return backupData;
+  }
+
+  Future<String> createBackupJson() async {
+    final backupData = await createBackupData();
     return const JsonEncoder.withIndent('  ').convert(backupData);
   }
 
@@ -149,6 +203,8 @@ class BackupService {
       List<PurchaseItem> newItems = [];
       List<String> newCategories = [];
       String? newCurrencySymbol;
+      Map<String, dynamic>? incomingCustomIcons;
+      final Map<String, dynamic> incomingUnknownFields = {};
       bool hasSchemaMap = false;
       bool hasSubGroupsKey = false;
       bool hasItemsKey = false;
@@ -185,9 +241,19 @@ class BackupService {
           }
         }
 
+        if (decoded['customCategoryIcons'] is Map) {
+          incomingCustomIcons = Map<String, dynamic>.from(decoded['customCategoryIcons'] as Map);
+        }
+
         if (decoded['currencySymbol'] is String &&
             (decoded['currencySymbol'] as String).trim().isNotEmpty) {
           newCurrencySymbol = (decoded['currencySymbol'] as String).trim();
+        }
+
+        for (final entry in decoded.entries) {
+          if (!knownRootKeys.contains(entry.key)) {
+            incomingUnknownFields[entry.key] = entry.value;
+          }
         }
       } else if (decoded is List) {
         for (final i in decoded) {
@@ -282,6 +348,14 @@ class BackupService {
         await _repository.saveSubGroups(existingSubGroups);
         await _repository.saveItems(existingItems);
         await CategoryManager.saveCategories(mergedCategories);
+        if (incomingCustomIcons != null) {
+          await CategoryManager.importCustomIconsFromJson(incomingCustomIcons, replace: false);
+        }
+        if (incomingUnknownFields.isNotEmpty) {
+          final existingUnknown = await loadUnknownRootFields();
+          existingUnknown.addAll(incomingUnknownFields);
+          await saveUnknownRootFields(existingUnknown);
+        }
       } else {
         if (hasSchemaMap) {
           // Ensure at least one non-template group exists so HomeScreen always has an active group
@@ -306,9 +380,12 @@ class BackupService {
           if (newCategories.isNotEmpty) {
             await CategoryManager.saveCategories(newCategories);
           }
-          if (newCurrencySymbol != null) {
-            await CurrencyManager.saveCurrencySymbol(newCurrencySymbol);
-          }
+          await CategoryManager.importCustomIconsFromJson(
+            incomingCustomIcons,
+            replace: true,
+          );
+          await CurrencyManager.saveCurrencySymbol(newCurrencySymbol ?? '₹');
+          await saveUnknownRootFields(incomingUnknownFields);
         } else if (newItems.isNotEmpty) {
           await _repository.saveItems(newItems);
         }

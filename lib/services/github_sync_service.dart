@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:internet_connection_checker_plus/internet_connection_checker_plus.dart';
 import '../services/backup_service.dart';
+import '../services/sync_merge.dart';
 
 enum ConflictResolution { merge, useRemote, useLocal }
 
@@ -39,9 +40,19 @@ class GitHubSyncCredentials {
 
 class GitHubSyncService {
   static const String _credsKey = 'github_sync_credentials_v1';
+  static const String _lastSyncedShaKey = 'github_last_synced_sha_v1';
+  static const String _lastSyncedSnapshotKey = 'github_last_synced_snapshot_v1';
+  static const String _dirtyKey = 'github_dirty_pending_push_v1';
   static const String _apiBase = 'https://api.github.com';
   static const String _filePath = 'purchases.json';
   static const int _maxConflictRetries = 3;
+
+  static bool areSnapshotsEqualIgnoringExportedAt(
+    Map<String, dynamic> a,
+    Map<String, dynamic> b,
+  ) {
+    return SyncMerge.areSnapshotsEqualIgnoringExportedAt(a, b);
+  }
 
   static int _localMutationVersion = 0;
   static Future<void> _pushChain = Future<void>.value();
@@ -114,6 +125,77 @@ class GitHubSyncService {
   Future<void> disconnect() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_credsKey);
+    await prefs.remove(_lastSyncedShaKey);
+    await prefs.remove(_lastSyncedSnapshotKey);
+    await prefs.remove(_dirtyKey);
+  }
+
+  Future<bool> hasPendingChanges() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_dirtyKey) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setPendingChanges(bool isDirty) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (isDirty) {
+        await prefs.setBool(_dirtyKey, true);
+      } else {
+        await prefs.remove(_dirtyKey);
+      }
+    } catch (_) {}
+  }
+
+  Future<String?> loadLastSyncedSha() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final sha = prefs.getString(_lastSyncedShaKey);
+      if (sha != null && sha.isNotEmpty) return sha;
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> saveLastSyncedSha(String? sha) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (sha == null || sha.isEmpty) {
+        await prefs.remove(_lastSyncedShaKey);
+      } else {
+        await prefs.setString(_lastSyncedShaKey, sha);
+      }
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> loadLastSyncedSnapshot() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final str = prefs.getString(_lastSyncedSnapshotKey);
+      if (str != null && str.isNotEmpty) {
+        final decoded = jsonDecode(str);
+        if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> saveLastSyncedSnapshot(Map<String, dynamic>? snapshot) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (snapshot == null) {
+        await prefs.remove(_lastSyncedSnapshotKey);
+      } else {
+        final cleaned = Map<String, dynamic>.from(snapshot)
+          ..remove('_sha')
+          ..remove('_empty');
+        await prefs.setString(_lastSyncedSnapshotKey, jsonEncode(cleaned));
+      }
+    } catch (_) {}
   }
 
   Map<String, String> _buildHeaders(String token) {
@@ -224,27 +306,40 @@ class GitHubSyncService {
     return {'_empty': true, '_sha': sha};
   }
 
-  /// Saves current local app data to purchases.json on GitHub with 409/422 SHA-conflict retries.
-  Future<String> pushToGitHub(GitHubSyncCredentials creds, {String? sha}) async {
+  /// Saves current local app data to purchases.json on GitHub with 409/422 SHA-conflict three-way merge retries.
+  Future<String> pushToGitHub(
+    GitHubSyncCredentials creds, {
+    String? sha,
+    bool skipIfUnchanged = true,
+  }) async {
+    var backupData = await _backupService.createBackupData();
+    final lastSnapshot = await loadLastSyncedSnapshot();
+    String? currentSha = (sha != null && sha.isNotEmpty) ? sha : await loadLastSyncedSha();
+
+    if (skipIfUnchanged &&
+        lastSnapshot != null &&
+        areSnapshotsEqualIgnoringExportedAt(backupData, lastSnapshot)) {
+      await setPendingChanges(false);
+      return currentSha ?? '';
+    }
+
     final hasInternet = await _hasInternetConnection();
     if (!hasInternet) {
       throw Exception('No internet connection. Please check your network and try again.');
     }
 
-    final jsonString = await _backupService.createBackupJson();
-    final base64Content = base64.encode(utf8.encode(jsonString));
-
     final url = Uri.parse(
       '$_apiBase/repos/${Uri.encodeComponent(creds.owner.trim())}/${Uri.encodeComponent(creds.repo.trim())}/contents/$_filePath',
     );
 
-    String? currentSha = sha;
-
     for (int attempt = 0; attempt <= _maxConflictRetries; attempt++) {
-      if (currentSha == null || currentSha.isEmpty || attempt > 0) {
+      if (currentSha == null || currentSha.isEmpty) {
         final existing = await fetchFromGitHub(creds);
         currentSha = existing?['_sha'] as String?;
       }
+
+      final jsonString = const JsonEncoder.withIndent('  ').convert(backupData);
+      final base64Content = base64.encode(utf8.encode(jsonString));
 
       final body = {
         'message': 'Update purchases.json from Purchase Tracker App',
@@ -267,12 +362,29 @@ class GitHubSyncService {
 
       if (response.statusCode == 200 || response.statusCode == 201) {
         final resData = jsonDecode(response.body);
-        return resData['content']?['sha'] ?? '';
+        final newSha = (resData['content']?['sha'] ?? '').toString();
+        await saveLastSyncedSha(newSha);
+        await saveLastSyncedSnapshot(backupData);
+        await setPendingChanges(false);
+        return newSha;
       }
 
       if (response.statusCode == 409 || response.statusCode == 422) {
         if (attempt < _maxConflictRetries) {
-          currentSha = null;
+          final latestRemote = await fetchFromGitHub(creds);
+          currentSha = latestRemote?['_sha'] as String?;
+          if (latestRemote != null && !isRemoteEmpty(latestRemote)) {
+            final cleanedRemote = Map<String, dynamic>.from(latestRemote)
+              ..remove('_sha')
+              ..remove('_empty');
+            final merged = SyncMerge.threeWayMerge(
+              base: lastSnapshot,
+              local: backupData,
+              remote: cleanedRemote,
+            );
+            await _backupService.restoreFromRawJson(jsonEncode(merged), merge: false);
+            backupData = merged;
+          }
           await Future.delayed(Duration(milliseconds: 250 * (attempt + 1)));
           continue;
         }
@@ -307,32 +419,42 @@ class GitHubSyncService {
       final remoteJsonString = jsonEncode(cleanedRemote);
 
       if (mode == ConflictResolution.merge) {
-        // Merge remote data into local app storage
-        await _backupService.restoreFromRawJson(remoteJsonString, merge: true);
-        // Push merged result back to GitHub
-        await pushToGitHub(creds, sha: remoteSha);
+        final baseSnapshot = await loadLastSyncedSnapshot();
+        final localSnapshot = await _backupService.createBackupData();
+        final merged = SyncMerge.threeWayMerge(
+          base: baseSnapshot,
+          local: localSnapshot,
+          remote: cleanedRemote,
+        );
+        await _backupService.restoreFromRawJson(jsonEncode(merged), merge: false);
+        await pushToGitHub(creds, sha: remoteSha, skipIfUnchanged: false);
       } else if (mode == ConflictResolution.useRemote) {
         // Overwrite local app storage with remote data (never pushes back)
         await _backupService.restoreFromRawJson(remoteJsonString, merge: false);
+        await saveLastSyncedSha(remoteSha);
+        await saveLastSyncedSnapshot(cleanedRemote);
+        await setPendingChanges(false);
       } else if (mode == ConflictResolution.useLocal) {
         // Overwrite remote GitHub file with local data
-        await pushToGitHub(creds, sha: remoteSha);
+        await pushToGitHub(creds, sha: remoteSha, skipIfUnchanged: false);
       }
     } else {
       // purchases.json does not exist yet or is empty -> Create/update it with current local app data
-      await pushToGitHub(creds, sha: remoteData?['_sha'] as String?);
+      await pushToGitHub(creds, sha: remoteData?['_sha'] as String?, skipIfUnchanged: false);
     }
 
     await saveCredentials(creds);
     return true;
   }
 
-  /// Fetches remote data and replaces local storage when Auto-Sync is enabled.
-  /// Returns true if local data was updated from GitHub.
+  /// Fetches remote data when Auto-Sync is enabled.
+  /// If unsynced local changes exist, merges instead of overwriting and pushes the merged result.
+  /// Returns true if local data was updated.
   Future<bool> fetchLatestIfAutoSync() async {
     final creds = await loadCredentials();
     if (creds == null || !creds.autoSync) return false;
 
+    final bool isDirty = await hasPendingChanges();
     final int mutationBefore = _localMutationVersion;
     final remoteData = await fetchFromGitHub(creds);
     if (_localMutationVersion != mutationBefore) {
@@ -340,7 +462,44 @@ class GitHubSyncService {
       return false;
     }
 
+    if (isDirty) {
+      if (remoteData != null && !isRemoteEmpty(remoteData)) {
+        final String? remoteSha = remoteData['_sha'] as String?;
+        final cleanedRemote = Map<String, dynamic>.from(remoteData)
+          ..remove('_sha')
+          ..remove('_empty');
+        final baseSnapshot = await loadLastSyncedSnapshot();
+        final localSnapshot = await _backupService.createBackupData();
+        final merged = SyncMerge.threeWayMerge(
+          base: baseSnapshot,
+          local: localSnapshot,
+          remote: cleanedRemote,
+        );
+        await _backupService.restoreFromRawJson(jsonEncode(merged), merge: false);
+        if (areSnapshotsEqualIgnoringExportedAt(merged, cleanedRemote)) {
+          await saveLastSyncedSha(remoteSha);
+          await saveLastSyncedSnapshot(cleanedRemote);
+          await setPendingChanges(false);
+        } else {
+          await pushToGitHub(creds, sha: remoteSha, skipIfUnchanged: false);
+        }
+        return true;
+      } else {
+        await pushToGitHub(
+          creds,
+          sha: remoteData?['_sha'] as String?,
+          skipIfUnchanged: false,
+        );
+        return false;
+      }
+    }
+
     if (remoteData != null && !isRemoteEmpty(remoteData)) {
+      final lastSha = await loadLastSyncedSha();
+      final remoteSha = remoteData['_sha'] as String?;
+      if (lastSha != null && remoteSha != null && remoteSha == lastSha) {
+        return false;
+      }
       await syncWithResolution(
         creds,
         remoteData: remoteData,
@@ -351,12 +510,22 @@ class GitHubSyncService {
     return false;
   }
 
+  /// Retries pending offline/failed pushes when Auto-Sync is enabled (e.g. on resume or reconnect).
+  Future<bool> retryPendingPushIfAutoSync() async {
+    final creds = await loadCredentials();
+    if (creds == null || !creds.autoSync) return false;
+    if (!await hasPendingChanges()) return false;
+    return await fetchLatestIfAutoSync();
+  }
+
   /// Pushes current local data directly when Auto-Sync is enabled.
   /// Serializes concurrent calls so rapid edits never overwrite newer state or race on SHA.
   Future<bool> pushIfAutoSyncEnabled() async {
     markLocalMutation();
     final creds = await loadCredentials();
     if (creds == null || !creds.autoSync) return false;
+
+    await setPendingChanges(true);
 
     if (!identical(Zone.current, _pushChainZone)) {
       _pushChainZone = Zone.current;

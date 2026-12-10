@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../constants/categories.dart';
@@ -34,8 +36,13 @@ enum StatusFilter {
 
 class HomeScreen extends StatefulWidget {
   final GitHubSyncService? syncService;
+  final Stream<List<ConnectivityResult>>? connectivityStream;
 
-  const HomeScreen({super.key, this.syncService});
+  const HomeScreen({
+    super.key,
+    this.syncService,
+    this.connectivityStream,
+  });
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -68,11 +75,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late final GitHubSyncService _syncService =
       widget.syncService ?? GitHubSyncService();
   bool _isCheckingAutoSync = false;
+  bool _hasUnsyncedChanges = false;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _connectivitySubscription =
+        (widget.connectivityStream ?? Connectivity().onConnectivityChanged).listen((results) {
+      if (results.any((r) => r != ConnectivityResult.none)) {
+        _retryPendingAutoSync();
+      }
+    });
     _loadData().then((_) => _checkAutoSync());
   }
 
@@ -80,6 +95,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkAutoSync();
+    }
+  }
+
+  Future<void> _refreshUnsyncedIndicator() async {
+    try {
+      final creds = await _syncService.loadCredentials();
+      final dirty = await _syncService.hasPendingChanges();
+      final next = creds != null && creds.autoSync && dirty;
+      if (mounted && next != _hasUnsyncedChanges) {
+        setState(() {
+          _hasUnsyncedChanges = next;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _retryPendingAutoSync() async {
+    if (_isCheckingAutoSync) return;
+    _isCheckingAutoSync = true;
+    try {
+      final updated = await _syncService.retryPendingPushIfAutoSync();
+      if (updated && mounted) {
+        await _loadData();
+      }
+    } catch (_) {
+    } finally {
+      _isCheckingAutoSync = false;
+      await _refreshUnsyncedIndicator();
     }
   }
 
@@ -94,6 +137,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (_) {
     } finally {
       _isCheckingAutoSync = false;
+      await _refreshUnsyncedIndicator();
     }
   }
 
@@ -101,10 +145,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     try {
       await _syncService.pushIfAutoSyncEnabled();
     } catch (_) {}
+    await _refreshUnsyncedIndicator();
   }
 
   @override
   void dispose() {
+    _connectivitySubscription?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _searchController.dispose();
     super.dispose();
@@ -137,6 +183,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _items = loadedItems;
         _isLoading = false;
       });
+      await _refreshUnsyncedIndicator();
     } catch (e) {
       setState(() {
         _items = getInitialSampleData();
@@ -273,7 +320,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return a.isPinned ? -1 : 1;
       });
       setState(() {});
-      await _repository.saveGroups(_groups);
+      await _repository.saveRegularGroups(_groups);
       _triggerAutoSyncPush();
       messenger.showSnackBar(
         SnackBar(
@@ -663,7 +710,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 setState(() {
                   _groups.add(newGroup);
                 });
-                _repository.saveGroups(_groups).then((_) => _triggerAutoSyncPush());
+                _repository.saveRegularGroups(_groups).then((_) => _triggerAutoSyncPush());
                 Navigator.pop(context);
                 _selectGroup(newGroup);
               }
@@ -770,7 +817,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       _activeGroup = updatedGroup;
                     }
                   });
-                  _repository.saveGroups(_groups).then((_) => _triggerAutoSyncPush());
+                  _repository.saveRegularGroups(_groups).then((_) => _triggerAutoSyncPush());
                 }
                 Navigator.pop(context);
               }
@@ -2021,7 +2068,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 _selectedCategory = CategoryConstants.all;
               }
             });
-            _saveItems();
+            if (oldName != null && newName != null) {
+              _saveItems();
+            } else {
+              _triggerAutoSyncPush();
+            }
           },
         ),
       ),
@@ -2589,6 +2640,40 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               onRefresh: _loadData,
               child: CustomScrollView(
                 slivers: [
+                  if (_hasUnsyncedChanges)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16.0, 8.0, 16.0, 0.0),
+                        child: InkWell(
+                          onTap: _checkAutoSync,
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: Colors.orange.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: Colors.orange.withValues(alpha: 0.45)),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.cloud_off_outlined, size: 16, color: Colors.orange.shade800),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Unsynced changes — tap to retry sync',
+                                    style: theme.textTheme.labelMedium?.copyWith(
+                                      color: Colors.orange.shade900,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                Icon(Icons.sync, size: 16, color: Colors.orange.shade800),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   // Sub-Groups / Months Horizontal Choice Bar
                   if (_subGroups.isNotEmpty) ...[
                     SliverToBoxAdapter(

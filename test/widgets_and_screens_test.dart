@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -601,6 +603,140 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
       expect(find.text('After Resume'), findsOneWidget);
+    });
+
+    testWidgets('HOM-06: template groups survive pinning, adding, and editing regular groups', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final repo = PurchaseRepository();
+      await repo.saveGroups([
+        PurchaseGroup(id: 'g1', name: 'Trip A'),
+        PurchaseGroup(id: 'tpl_keep', name: 'Keep Me Template', isTemplate: true),
+      ]);
+
+      final syncService = GitHubSyncService(
+        httpClient: MockClient((_) async => http.Response('err', 500)),
+        internetCheckerOverride: () async => true,
+      );
+
+      await tester.pumpWidget(MaterialApp(home: HomeScreen(syncService: syncService)));
+      await tester.pumpAndSettle();
+
+      // 1. Pin group
+      await tester.tap(find.byTooltip('Switch Group'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.byIcon(Icons.more_vert),
+        ).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Pin Group to Top'));
+      await tester.pumpAndSettle();
+      expect((await repo.getTemplateGroups()).map((g) => g.id), contains('tpl_keep'));
+
+      // 2. Add group
+      await tester.tap(find.byTooltip('Switch Group'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Add Group'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextFormField, 'Group Name * (Max 30 chars)'), 'Trip B');
+      await tester.tap(find.text('Create'));
+      await tester.pumpAndSettle();
+      expect((await repo.getTemplateGroups()).map((g) => g.id), contains('tpl_keep'));
+
+      // 3. Edit group
+      await tester.tap(find.byTooltip('Switch Group'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.byIcon(Icons.more_vert),
+        ).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Edit Group'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextFormField, 'Group Name * (Max 30 chars)'), 'Trip A Renamed');
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      final templates = await repo.getTemplateGroups();
+      expect(templates.map((g) => g.id), equals(['tpl_keep']));
+      expect((await repo.getGroups()).map((g) => g.name), containsAll(['Trip A Renamed', 'Trip B']));
+    });
+
+    testWidgets('HOM-07: offline edit persists dirty flag and retries on connectivity restore without losing edits', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final repo = PurchaseRepository();
+      await repo.saveGroups([PurchaseGroup(id: 'g1', name: 'Trip')]);
+      await repo.saveItems([
+        PurchaseItem(id: 'i1', groupId: 'g1', name: 'Offline Helmet', plannedPrice: 1500, category: 'Other'),
+      ]);
+
+      bool isOnline = false;
+      Map<String, dynamic>? pushedPayload;
+      final client = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(
+            _encodeGitHubFileResponse({
+              'groups': [{'id': 'g1', 'name': 'Trip'}],
+              'subGroups': [],
+              'items': [
+                {'id': 'i1', 'groupId': 'g1', 'name': 'Offline Helmet', 'plannedPrice': 1500, 'category': 'Other'},
+              ],
+            }, sha: 'sha_1'),
+            200,
+          );
+        }
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        pushedPayload = jsonDecode(utf8.decode(base64.decode(body['content'] as String)))
+            as Map<String, dynamic>;
+        return http.Response(jsonEncode({'content': {'sha': 'sha_2'}}), 200);
+      });
+
+      final syncService = GitHubSyncService(
+        httpClient: client,
+        internetCheckerOverride: () async => isOnline,
+      );
+      await syncService.saveCredentials(
+        GitHubSyncCredentials(owner: 'u', repo: 'r', token: 't', autoSync: true),
+      );
+
+      final connectivityController = StreamController<List<ConnectivityResult>>.broadcast();
+      addTearDown(connectivityController.close);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomeScreen(
+            syncService: syncService,
+            connectivityStream: connectivityController.stream,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Toggle item purchased while offline
+      await tester.tap(find.byType(Checkbox).first);
+      await tester.pumpAndSettle();
+
+      expect(await syncService.hasPendingChanges(), isTrue);
+      expect(find.textContaining('Unsynced changes'), findsOneWidget);
+
+      // Restore connectivity -> automatic retry pushes offline edit and clears indicator
+      isOnline = true;
+      connectivityController.add([ConnectivityResult.wifi]);
+      await tester.pumpAndSettle();
+
+      expect(await syncService.hasPendingChanges(), isFalse);
+      expect(find.textContaining('Unsynced changes'), findsNothing);
+      expect(pushedPayload, isNotNull);
+      final pushedItem = (pushedPayload!['items'] as List).single as Map<String, dynamic>;
+      expect(pushedItem['isCompleted'], isTrue);
     });
   });
 }
